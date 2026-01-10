@@ -118,6 +118,10 @@ pub enum LinkHandleResult {
 pub enum LinkEvent {
     Activated,
     Data(LinkPayload),
+    ResourcePacket {
+        context: PacketContext,
+        data: Vec<u8>,
+    },
     Closed,
 }
 
@@ -270,16 +274,35 @@ impl Link {
                 }
             }
             PacketContext::KeepAlive => {
-                if packet.data.len() >= 1 && packet.data.as_slice()[0] == 0xFF {
+                if packet.data.len() > 0 && packet.data.as_slice()[0] == 0xFF {
                     self.request_time = Instant::now();
                     log::trace!("link({}): keep-alive request", self.id);
                     return LinkHandleResult::KeepAlive;
                 }
-                if packet.data.len() >= 1 && packet.data.as_slice()[0] == 0xFE {
+                if packet.data.len() > 0 && packet.data.as_slice()[0] == 0xFE {
                     log::trace!("link({}): keep-alive response", self.id);
                     self.request_time = Instant::now();
                     return LinkHandleResult::None;
                 }
+            }
+            PacketContext::Resource
+            | PacketContext::ResourceAdvrtisement
+            | PacketContext::ResourceRequest
+            | PacketContext::ResourceHashUpdate
+            | PacketContext::ResourceProof
+            | PacketContext::ResourceInitiatorCancel
+            | PacketContext::ResourceReceiverCancel => {
+                log::debug!(
+                    "link({}): resource packet {:?} {}B",
+                    self.id,
+                    packet.context,
+                    packet.data.len()
+                );
+                self.request_time = Instant::now();
+                self.post_event(LinkEvent::ResourcePacket {
+                    context: packet.context,
+                    data: packet.data.as_slice().to_vec(),
+                });
             }
             _ => {}
         }
