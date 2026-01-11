@@ -219,9 +219,21 @@ impl ResourceManager {
         self.incoming.get(hash)
     }
 
+    pub fn resource_info(&self, hash: &Hash) -> Option<ResourceInfo> {
+        self.incoming.get(hash).map(|r| ResourceInfo {
+            total_parts: r.total_parts as u32,
+            received_count: r.received_count as u32,
+        })
+    }
+
     pub fn remove_resource(&mut self, hash: &Hash) {
         self.incoming.remove(hash);
     }
+}
+
+pub struct ResourceInfo {
+    pub total_parts: u32,
+    pub received_count: u32,
 }
 
 pub enum ResourceHandleResult {

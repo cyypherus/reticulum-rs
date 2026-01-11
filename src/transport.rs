@@ -453,6 +453,10 @@ impl Transport {
             .is_some()
     }
 
+    pub async fn path_hops(&self, address: &AddressHash) -> Option<u8> {
+        self.handler.lock().await.path_table.hops(address)
+    }
+
     pub async fn request_path(&self, destination_hash: &AddressHash) {
         use crate::hash::Hash;
         use crate::packet::PropagationType;

@@ -38,6 +38,10 @@ impl PathTable {
         self.map.get(destination).map(|entry| entry.received_from)
     }
 
+    pub fn hops(&self, destination: &AddressHash) -> Option<u8> {
+        self.map.get(destination).map(|entry| entry.hops)
+    }
+
     pub fn handle_announce(
         &mut self,
         announce: &Packet,
