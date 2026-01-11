@@ -71,20 +71,23 @@ pub struct Resource {
 impl Resource {
     pub fn accept(adv: &ResourceAdvertisement, sdu: usize) -> Self {
         let total_parts = ((adv.transfer_size as f64) / (sdu as f64)).ceil() as usize;
+        let total_parts = std::cmp::max(1, total_parts);
 
         let mut hashmap = vec![None; total_parts];
         let hashmap_raw = &adv.hashmap;
         let hashes = hashmap_raw.len() / MAPHASH_LEN;
-        for i in 0..hashes {
+        let hashes_to_copy = std::cmp::min(hashes, total_parts);
+        for i in 0..hashes_to_copy {
             let mut h = [0u8; MAPHASH_LEN];
             h.copy_from_slice(&hashmap_raw[i * MAPHASH_LEN..(i + 1) * MAPHASH_LEN]);
             hashmap[i] = Some(h);
         }
 
         log::debug!(
-            "resource: accepting {} transfer_size={} parts={} hashmap_entries={}",
+            "resource: accepting {} transfer_size={} sdu={} parts={} hashmap_entries={}",
             adv.hash,
             adv.transfer_size,
+            sdu,
             total_parts,
             hashes
         );
@@ -226,11 +229,17 @@ impl Resource {
         request_data.extend_from_slice(&requested_hashes);
 
         log::debug!(
-            "resource {}: requesting {} parts (exhausted={}, waiting_hmu={})",
+            "resource {}: requesting {} parts (exhausted={}, waiting_hmu={}, request_len={})",
             self.hash,
             self.outstanding_parts,
             hashmap_exhausted == HASHMAP_IS_EXHAUSTED,
-            self.waiting_for_hmu
+            self.waiting_for_hmu,
+            request_data.len()
+        );
+        log::trace!(
+            "resource {}: request_data={}",
+            self.hash,
+            hex::encode(&request_data)
         );
 
         let mut packet_data = PacketDataBuffer::new();

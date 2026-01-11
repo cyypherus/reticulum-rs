@@ -353,6 +353,13 @@ impl EncryptIdentity for PrivateIdentity {
     ) -> Result<&'a [u8], RnsError> {
         let mut out_offset = 0;
 
+        log::trace!(
+            "encrypt: plaintext_len={} sign_key={} enc_key={}",
+            text.len(),
+            hex::encode(&derived_key.as_bytes()[..DERIVED_KEY_LENGTH / 2]),
+            hex::encode(&derived_key.as_bytes()[DERIVED_KEY_LENGTH / 2..])
+        );
+
         let token = Fernet::new_from_slices(
             &derived_key.as_bytes()[..DERIVED_KEY_LENGTH / 2],
             &derived_key.as_bytes()[DERIVED_KEY_LENGTH / 2..],
@@ -361,6 +368,8 @@ impl EncryptIdentity for PrivateIdentity {
         .encrypt(PlainText::from(text), &mut out_buf[out_offset..])?;
 
         out_offset += token.len();
+
+        log::trace!("encrypt: output_len={}", out_offset);
 
         Ok(&out_buf[..out_offset])
     }
@@ -377,6 +386,13 @@ impl DecryptIdentity for PrivateIdentity {
         if data.len() <= PUBLIC_KEY_LENGTH {
             return Err(RnsError::InvalidArgument);
         }
+
+        log::trace!(
+            "decrypt: ciphertext_len={} sign_key={} enc_key={}",
+            data.len(),
+            hex::encode(&derived_key.as_bytes()[..DERIVED_KEY_LENGTH / 2]),
+            hex::encode(&derived_key.as_bytes()[DERIVED_KEY_LENGTH / 2..])
+        );
 
         let fernet = Fernet::new_from_slices(
             &derived_key.as_bytes()[..DERIVED_KEY_LENGTH / 2],

@@ -122,6 +122,10 @@ pub enum LinkEvent {
         context: PacketContext,
         data: Vec<u8>,
     },
+    Response {
+        request_id: Vec<u8>,
+        data: Vec<u8>,
+    },
     Closed,
 }
 
@@ -304,7 +308,46 @@ impl Link {
                     data: packet.data.as_slice().to_vec(),
                 });
             }
-            _ => {}
+            PacketContext::Response => {
+                let mut buffer = [0u8; PACKET_MDU];
+                if let Ok(plain_text) = self.decrypt(packet.data.as_slice(), &mut buffer[..]) {
+                    log::debug!("link({}): response {}B", self.id, plain_text.len());
+                    self.request_time = Instant::now();
+                    let mut cursor = std::io::Cursor::new(plain_text);
+                    if let Ok(unpacked) = rmpv::decode::read_value(&mut cursor) {
+                        if let rmpv::Value::Array(arr) = unpacked {
+                            if arr.len() >= 2 {
+                                let request_id = match &arr[0] {
+                                    rmpv::Value::Binary(b) => b.clone(),
+                                    _ => {
+                                        log::warn!("link({}): response has non-binary request_id", self.id);
+                                        return LinkHandleResult::None;
+                                    }
+                                };
+                                let response_data = match &arr[1] {
+                                    rmpv::Value::Binary(b) => b.clone(),
+                                    rmpv::Value::String(s) => s.as_bytes().to_vec(),
+                                    other => {
+                                        log::warn!("link({}): unexpected response data type: {:?}", self.id, other);
+                                        return LinkHandleResult::None;
+                                    }
+                                };
+                                self.post_event(LinkEvent::Response {
+                                    request_id,
+                                    data: response_data,
+                                });
+                            }
+                        }
+                    } else {
+                        log::warn!("link({}): failed to unpack response", self.id);
+                    }
+                } else {
+                    log::error!("link({}): can't decrypt response packet", self.id);
+                }
+            }
+            _ => {
+                log::trace!("link({}): unhandled context {:?}", self.id, packet.context);
+            }
         }
 
         LinkHandleResult::None

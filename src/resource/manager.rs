@@ -1,10 +1,16 @@
 use std::collections::HashMap;
 
 use crate::hash::{AddressHash, Hash, HASH_SIZE};
-use crate::packet::{Packet, PacketContext, PacketDataBuffer, PACKET_MDU};
+use crate::packet::{Packet, PacketContext, PacketDataBuffer};
 
 use super::advertisement::ResourceAdvertisement;
 use super::receiver::{Resource, ResourceStatus};
+
+// Link MDU calculation from Python RNS:
+// MDU = floor((MTU - IFAC_MIN_SIZE - HEADER_MINSIZE - TOKEN_OVERHEAD) / AES128_BLOCKSIZE) * AES128_BLOCKSIZE - 1
+// With MTU=500, IFAC_MIN_SIZE=1, HEADER_MINSIZE=19, TOKEN_OVERHEAD=48, AES128_BLOCKSIZE=16:
+// MDU = floor((500 - 1 - 19 - 48) / 16) * 16 - 1 = 431
+const LINK_MDU: usize = 431;
 
 pub struct ResourceManager {
     incoming: HashMap<Hash, Resource>,
@@ -15,7 +21,7 @@ impl Default for ResourceManager {
     fn default() -> Self {
         Self {
             incoming: HashMap::new(),
-            sdu: PACKET_MDU,
+            sdu: LINK_MDU,
         }
     }
 }
@@ -51,8 +57,11 @@ impl ResourceManager {
                         );
 
                         if self.incoming.contains_key(&adv.hash) {
-                            log::debug!("resource_manager: resource {} already exists", adv.hash);
-                            return ResourceHandleResult::None;
+                            log::debug!(
+                                "resource_manager: resource {} already exists, re-requesting parts",
+                                adv.hash
+                            );
+                            return ResourceHandleResult::RequestParts(adv.hash);
                         }
 
                         let resource = Resource::accept(&adv, self.sdu);

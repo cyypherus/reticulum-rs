@@ -111,6 +111,7 @@ impl TcpClient {
                                             break;
                                         }
                                         Ok(n) => {
+                                            log::trace!("tcp_client: read {} bytes from socket", n);
                                             // TCP stream may contain several or partial HDLC frames
                                             for i in 0..n {
                                                 // Push new byte from the end of buffer
@@ -181,10 +182,13 @@ impl TcpClient {
                             Some(message) = tx_channel.recv() => {
                                 let packet = message.packet;
                                 if PACKET_TRACE {
-                                    log::trace!("tcp_client: tx >> ({}) {}", iface_address, packet);
+                                    log::trace!("tcp_client: tx >> ({}) {} ctx={:02x}", iface_address, packet, packet.context as u8);
                                 }
                                 let mut output = OutputBuffer::new(&mut tx_buffer);
                                 if let Ok(_) = packet.serialize(&mut output) {
+                                    if PACKET_TRACE {
+                                        log::trace!("tcp_client: tx raw {}B = {}", output.as_slice().len(), hex::encode(output.as_slice()));
+                                    }
 
                                     let mut hdlc_output = OutputBuffer::new(&mut hdlc_tx_buffer[..]);
 

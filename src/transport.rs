@@ -206,14 +206,30 @@ impl Transport {
     }
 
     pub async fn outbound(&self, packet: &Packet) {
-        let (packet, maybe_iface) = self.handler.lock().await.path_table.handle_packet(packet);
+        let mut handler = self.handler.lock().await;
+        let (routed_packet, maybe_iface) = handler.path_table.handle_packet(packet);
 
         if let Some(iface) = maybe_iface {
-            self.send_direct(iface, packet.clone()).await;
-            log::trace!("Sent outbound packet to {}", iface);
+            // We have a known path - send directly to the next hop
+            log::debug!(
+                "tp({}): outbound routed {:?} to {} via {}",
+                handler.config.name,
+                packet.header.packet_type,
+                packet.destination,
+                iface
+            );
+            drop(handler);
+            self.send_direct(iface, routed_packet).await;
+        } else {
+            // No known path - broadcast
+            log::debug!(
+                "tp({}): outbound broadcast {:?} to {}",
+                handler.config.name,
+                packet.header.packet_type,
+                packet.destination
+            );
+            handler.send_packet(*packet).await;
         }
-
-        // TODO handle other cases
     }
 
     pub fn iface_manager(&self) -> Arc<Mutex<InterfaceManager>> {
@@ -229,7 +245,12 @@ impl Transport {
     }
 
     pub async fn send_packet(&self, packet: Packet) {
-        self.handler.lock().await.send_packet(packet).await;
+        // Route link packets through path table for multi-hop destinations
+        if packet.header.destination_type == DestinationType::Link {
+            self.outbound(&packet).await;
+        } else {
+            self.handler.lock().await.send_packet(packet).await;
+        }
     }
 
     pub async fn send_announce(
@@ -374,7 +395,8 @@ impl Transport {
 
         let link = Arc::new(Mutex::new(link));
 
-        self.send_packet(packet).await;
+        // Route through path table to add transport header for multi-hop destinations
+        self.outbound(&packet).await;
 
         self.handler
             .lock()
@@ -567,8 +589,20 @@ async fn handle_data<'a>(packet: &Packet, handler: MutexGuard<'a, TransportHandl
             }
         }
 
+        log::trace!(
+            "tp({}): handle_data for link dest={}, out_links count={}",
+            handler.config.name,
+            packet.destination,
+            handler.out_links.len()
+        );
         for link in handler.out_links.values() {
             let mut link = link.lock().await;
+            log::trace!(
+                "tp({}): checking out_link id={} for packet dest={}",
+                handler.config.name,
+                link.id(),
+                packet.destination
+            );
             let _ = link.handle_packet(packet);
             data_handled = true;
         }

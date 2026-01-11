@@ -2,7 +2,7 @@ use std::{collections::HashMap, time::Instant};
 
 use crate::{
     hash::{AddressHash, Hash},
-    packet::{DestinationType, Header, HeaderType, IfacFlag, Packet, PacketType},
+    packet::{DestinationType, Header, HeaderType, IfacFlag, Packet, PacketType, PropagationType},
 };
 
 pub struct PathEntry {
@@ -129,12 +129,17 @@ impl PathTable {
             None => return (*original_packet, None),
         };
 
+        // For 1 hop destinations, send directly without transport headers
+        if entry.hops == 1 {
+            return (*original_packet, Some(entry.iface));
+        }
+
         (
             Packet {
                 header: Header {
-                    ifac_flag: IfacFlag::Authenticated,
+                    ifac_flag: original_packet.header.ifac_flag,
                     header_type: HeaderType::Type2,
-                    propagation_type: original_packet.header.propagation_type,
+                    propagation_type: PropagationType::Transport,
                     destination_type: original_packet.header.destination_type,
                     packet_type: original_packet.header.packet_type,
                     hops: original_packet.header.hops,
