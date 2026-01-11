@@ -18,7 +18,7 @@ use super::hdlc::Hdlc;
 use super::{Interface, InterfaceContext};
 
 // TODO: Configure via features
-const PACKET_TRACE: bool = false;
+const PACKET_TRACE: bool = true;
 
 pub struct TcpClient {
     addr: String,
