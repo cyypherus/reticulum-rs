@@ -55,8 +55,9 @@ pub const PATHFINDER_M: usize = 128; // Max hops
 const INTERVAL_LINKS_CHECK: Duration = Duration::from_secs(1);
 const INTERVAL_INPUT_LINK_CLEANUP: Duration = Duration::from_secs(20);
 const INTERVAL_OUTPUT_LINK_RESTART: Duration = Duration::from_secs(60);
-const INTERVAL_OUTPUT_LINK_REPEAT: Duration = Duration::from_secs(6);
 const INTERVAL_OUTPUT_LINK_KEEP: Duration = Duration::from_secs(5);
+const LINK_ESTABLISHMENT_TIMEOUT_PER_HOP: Duration = Duration::from_secs(6);
+const LINK_ESTABLISHMENT_BASE_TIMEOUT: Duration = Duration::from_secs(15);
 const INTERVAL_IFACE_CLEANUP: Duration = Duration::from_secs(10);
 const INTERVAL_ANNOUNCES_RETRANSMIT: Duration = Duration::from_secs(1);
 const INTERVAL_KEEP_PACKET_CACHED: Duration = Duration::from_secs(180);
@@ -826,13 +827,17 @@ async fn handle_check_links<'a>(mut handler: MutexGuard<'a, TransportHandler>) {
         }
 
         if link.status() == LinkStatus::Pending {
-            if link.elapsed() > INTERVAL_OUTPUT_LINK_REPEAT {
+            // Calculate establishment timeout based on hops (like Python RNS)
+            // For now use a reasonable default since we don't track hops per link
+            let establishment_timeout = LINK_ESTABLISHMENT_BASE_TIMEOUT + LINK_ESTABLISHMENT_TIMEOUT_PER_HOP * 3;
+            if link.elapsed() > establishment_timeout {
                 log::warn!(
-                    "tp({}): repeat link request {}",
+                    "tp({}): link {} establishment timed out after {:?}",
                     handler.config.name,
-                    link.id()
+                    link.id(),
+                    link.elapsed()
                 );
-                handler.send_packet(link.request()).await;
+                link.close();
             }
         }
     }
