@@ -444,6 +444,55 @@ impl Transport {
         self.handler.lock().await.has_destination(address)
     }
 
+    pub async fn has_path(&self, address: &AddressHash) -> bool {
+        self.handler
+            .lock()
+            .await
+            .path_table
+            .next_hop(address)
+            .is_some()
+    }
+
+    pub async fn request_path(&self, destination_hash: &AddressHash) {
+        use crate::hash::Hash;
+        use crate::packet::PropagationType;
+        use rand_core::RngCore;
+
+        let path_request_dest = DestinationName::new("rnstransport", "path.request");
+        let name_hash = path_request_dest.as_name_hash_slice();
+        let dest_hash = AddressHash::new_from_hash(&Hash::new_from_slice(name_hash));
+
+        let mut random_bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut random_bytes);
+        let request_tag = Hash::new_from_slice(&random_bytes);
+
+        let mut data = PacketDataBuffer::new();
+        data.safe_write(destination_hash.as_slice());
+        data.safe_write(&request_tag.as_slice()[..16]);
+
+        let packet = Packet {
+            header: Header {
+                destination_type: DestinationType::Plain,
+                packet_type: PacketType::Data,
+                propagation_type: PropagationType::Broadcast,
+                ..Default::default()
+            },
+            ifac: None,
+            destination: dest_hash,
+            transport: None,
+            context: PacketContext::None,
+            data,
+        };
+
+        log::debug!(
+            "tp({}): sending path request for {}",
+            self.name,
+            destination_hash
+        );
+
+        self.handler.lock().await.send_packet(packet).await;
+    }
+
     pub fn get_handler(&self) -> Arc<Mutex<TransportHandler>> {
         // direct access to handler for testing purposes
         self.handler.clone()

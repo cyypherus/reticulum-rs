@@ -90,6 +90,13 @@ impl AddressHash {
         Self { 0: hash }
     }
 
+    pub fn from_bytes(data: &[u8]) -> Self {
+        let mut hash = [0u8; ADDRESS_HASH_SIZE];
+        let copy_len = std::cmp::min(data.len(), ADDRESS_HASH_SIZE);
+        hash[..copy_len].copy_from_slice(&data[..copy_len]);
+        Self { 0: hash }
+    }
+
     pub fn new_from_hash(hash: &Hash) -> Self {
         let mut address_hash = [0u8; ADDRESS_HASH_SIZE];
         address_hash.copy_from_slice(&hash.0[0..ADDRESS_HASH_SIZE]);
