@@ -70,8 +70,7 @@ pub struct Resource {
 
 impl Resource {
     pub fn accept(adv: &ResourceAdvertisement, sdu: usize) -> Self {
-        let total_parts = ((adv.transfer_size as f64) / (sdu as f64)).ceil() as usize;
-        let total_parts = std::cmp::max(1, total_parts);
+        let total_parts = adv.num_parts as usize;
 
         let mut hashmap = vec![None; total_parts];
         let hashmap_raw = &adv.hashmap;
