@@ -45,6 +45,13 @@ impl Hash {
         Self { 0: hash }
     }
 
+    pub fn from_bytes(data: &[u8]) -> Self {
+        let mut hash = [0u8; HASH_SIZE];
+        let copy_len = std::cmp::min(data.len(), HASH_SIZE);
+        hash[..copy_len].copy_from_slice(&data[..copy_len]);
+        Self { 0: hash }
+    }
+
     pub fn new_from_rand<R: CryptoRngCore>(mut rng: R) -> Self {
         let mut hash = [0u8; HASH_SIZE];
         let mut data = [0u8; HASH_SIZE];

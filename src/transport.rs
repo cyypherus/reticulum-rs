@@ -863,7 +863,8 @@ async fn handle_check_links<'a>(mut handler: MutexGuard<'a, TransportHandler>) {
         if link.status() == LinkStatus::Pending {
             // Calculate establishment timeout based on hops (like Python RNS)
             // For now use a reasonable default since we don't track hops per link
-            let establishment_timeout = LINK_ESTABLISHMENT_BASE_TIMEOUT + LINK_ESTABLISHMENT_TIMEOUT_PER_HOP * 3;
+            let establishment_timeout =
+                LINK_ESTABLISHMENT_BASE_TIMEOUT + LINK_ESTABLISHMENT_TIMEOUT_PER_HOP * 3;
             if link.elapsed() > establishment_timeout {
                 log::warn!(
                     "tp({}): link {} establishment timed out after {:?}",

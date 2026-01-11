@@ -58,7 +58,7 @@ impl ResourceAdvertisement {
                 "h" => {
                     let bytes = val.as_slice()?;
                     if bytes.len() >= HASH_SIZE {
-                        adv.hash = Hash::new_from_slice(&bytes[..HASH_SIZE]);
+                        adv.hash = Hash::from_bytes(&bytes[..HASH_SIZE]);
                     }
                 }
                 "r" => {
@@ -70,7 +70,7 @@ impl ResourceAdvertisement {
                 "o" => {
                     let bytes = val.as_slice()?;
                     if bytes.len() >= HASH_SIZE {
-                        adv.original_hash = Hash::new_from_slice(&bytes[..HASH_SIZE]);
+                        adv.original_hash = Hash::from_bytes(&bytes[..HASH_SIZE]);
                     }
                 }
                 "i" => adv.segment_index = val.as_u64()? as u32,

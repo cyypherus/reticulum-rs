@@ -320,7 +320,10 @@ impl Link {
                                 let request_id = match &arr[0] {
                                     rmpv::Value::Binary(b) => b.clone(),
                                     _ => {
-                                        log::warn!("link({}): response has non-binary request_id", self.id);
+                                        log::warn!(
+                                            "link({}): response has non-binary request_id",
+                                            self.id
+                                        );
                                         return LinkHandleResult::None;
                                     }
                                 };
@@ -328,7 +331,11 @@ impl Link {
                                     rmpv::Value::Binary(b) => b.clone(),
                                     rmpv::Value::String(s) => s.as_bytes().to_vec(),
                                     other => {
-                                        log::warn!("link({}): unexpected response data type: {:?}", self.id, other);
+                                        log::warn!(
+                                            "link({}): unexpected response data type: {:?}",
+                                            self.id,
+                                            other
+                                        );
                                         return LinkHandleResult::None;
                                     }
                                 };

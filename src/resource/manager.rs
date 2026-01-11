@@ -39,6 +39,11 @@ impl ResourceManager {
     ) -> ResourceHandleResult {
         match packet.context {
             PacketContext::ResourceAdvrtisement => {
+                log::trace!(
+                    "resource_manager: raw advertisement ciphertext len={} hex={}",
+                    packet.data.len(),
+                    hex::encode(packet.data.as_slice())
+                );
                 let plaintext = match decrypt_fn(packet.data.as_slice()) {
                     Some(p) => p,
                     None => {
@@ -46,6 +51,11 @@ impl ResourceManager {
                         return ResourceHandleResult::None;
                     }
                 };
+                log::trace!(
+                    "resource_manager: decrypted plaintext len={} hex={}",
+                    plaintext.len(),
+                    hex::encode(&plaintext)
+                );
 
                 match ResourceAdvertisement::unpack(&plaintext) {
                     Some(adv) => {
@@ -78,17 +88,13 @@ impl ResourceManager {
             }
 
             PacketContext::Resource => {
-                let plaintext = match decrypt_fn(packet.data.as_slice()) {
-                    Some(p) => p,
-                    None => {
-                        log::error!("resource_manager: failed to decrypt resource part");
-                        return ResourceHandleResult::None;
-                    }
-                };
+                // Resource data packets are NOT encrypted by the link -
+                // the resource handles its own encryption at a higher level
+                let part_data = packet.data.as_slice();
 
                 for resource in self.incoming.values_mut() {
                     if resource.status == ResourceStatus::Transferring
-                        && resource.receive_part(&plaintext)
+                        && resource.receive_part(part_data)
                     {
                         if resource.is_complete() {
                             return ResourceHandleResult::Assemble(resource.hash);
@@ -117,7 +123,7 @@ impl ResourceManager {
                     return ResourceHandleResult::None;
                 }
 
-                let resource_hash = Hash::new_from_slice(&plaintext[..HASH_SIZE]);
+                let resource_hash = Hash::from_bytes(&plaintext[..HASH_SIZE]);
 
                 if let Some(resource) = self.incoming.get_mut(&resource_hash) {
                     let update_data = &plaintext[HASH_SIZE..];
@@ -137,7 +143,7 @@ impl ResourceManager {
                 };
 
                 if plaintext.len() >= HASH_SIZE {
-                    let resource_hash = Hash::new_from_slice(&plaintext[..HASH_SIZE]);
+                    let resource_hash = Hash::from_bytes(&plaintext[..HASH_SIZE]);
                     if let Some(resource) = self.incoming.get_mut(&resource_hash) {
                         resource.cancel();
                         log::info!(
