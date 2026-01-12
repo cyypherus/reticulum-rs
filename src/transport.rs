@@ -809,6 +809,10 @@ async fn handle_data<'a>(packet: &Packet, handler: MutexGuard<'a, TransportHandl
         if lookup.is_some() {
             let sent = send_to_next_hop(packet, &handler, lookup).await;
 
+            if sent {
+                handler.stats.record_link_packet_relayed();
+            }
+
             log::trace!(
                 "tp({}): {} packet to remote link {}",
                 handler.config.name,
