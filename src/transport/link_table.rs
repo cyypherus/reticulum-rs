@@ -9,6 +9,8 @@ use crate::identity::Identity;
 use crate::packet::{Header, HeaderType, IfacFlag, Packet};
 
 const LINK_MTU_SIZE: usize = 3;
+const ESTABLISHMENT_TIMEOUT_PER_HOP: Duration = Duration::from_secs(6);
+const EXTRA_LINK_PROOF_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct LinkEntry {
     pub timestamp: Instant,
@@ -69,9 +71,13 @@ impl LinkTable {
         let now = Instant::now();
         let taken_hops = link_request.header.hops + 1;
 
+        let effective_hops = remaining_hops.max(1) as u32;
+        let proof_timeout =
+            now + ESTABLISHMENT_TIMEOUT_PER_HOP * effective_hops + EXTRA_LINK_PROOF_TIMEOUT;
+
         let entry = LinkEntry {
             timestamp: now,
-            proof_timeout: now + Duration::from_secs(600), // TODO
+            proof_timeout,
             next_hop,
             next_hop_iface: iface,
             received_from,

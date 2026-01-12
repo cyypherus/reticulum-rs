@@ -27,6 +27,8 @@ use crate::destination::SingleInputDestination;
 use crate::destination::SingleOutputDestination;
 
 use crate::hash::AddressHash;
+use crate::hash::Hash;
+use crate::hash::HASH_SIZE;
 use crate::identity::PrivateIdentity;
 
 use crate::iface::InterfaceManager;
@@ -572,6 +574,36 @@ impl TransportHandler {
 
         is_new || allow_duplicate
     }
+
+    async fn handle_cache_request(&self, packet: &Packet) -> Option<Packet> {
+        if packet.context != PacketContext::CacheRequest {
+            return None;
+        }
+
+        if packet.data.len() != HASH_SIZE {
+            return None;
+        }
+
+        let requested_hash = Hash::from_bytes(packet.data.as_slice());
+        let cached = self.packet_cache.lock().await.get_packet(&requested_hash);
+
+        if cached.is_some() {
+            log::debug!(
+                "tp({}): cache request hit for hash {}",
+                self.config.name,
+                requested_hash
+            );
+        }
+
+        cached
+    }
+
+    fn should_cache_packet(packet: &Packet) -> bool {
+        !matches!(
+            packet.header.packet_type,
+            PacketType::Announce | PacketType::Proof
+        )
+    }
 }
 
 async fn handle_proof<'a>(
@@ -654,6 +686,24 @@ async fn handle_transport_packet<'a>(
     let (next_hop, outbound_iface) = entry;
     let remaining_hops = handler.path_table.hops(&packet.destination).unwrap_or(0);
 
+    // For link requests with MTU signalling bytes (67 bytes), strip the MTU bytes
+    // since we don't track interface MTUs (disable MTU upgrade).
+    // Link request data: ECPUBSIZE (64) or ECPUBSIZE + LINK_MTU_SIZE (67)
+    const ECPUBSIZE: usize = 64;
+    const LINK_MTU_SIZE: usize = 3;
+
+    let forwarded_data = if packet.header.packet_type == PacketType::LinkRequest
+        && packet.data.len() == ECPUBSIZE + LINK_MTU_SIZE
+    {
+        log::debug!(
+            "tp({}): stripping MTU signalling bytes from link request (disabling MTU upgrade)",
+            handler.config.name
+        );
+        PacketDataBuffer::new_from_slice(&packet.data.as_slice()[..ECPUBSIZE])
+    } else {
+        packet.data
+    };
+
     // Python Transport.py lines 1433-1449
     let forwarded_packet = if remaining_hops > 1 {
         // More than 1 hop: keep Type2 header with new next_hop
@@ -670,7 +720,7 @@ async fn handle_transport_packet<'a>(
             destination: packet.destination,
             transport: Some(next_hop),
             context: packet.context,
-            data: packet.data,
+            data: forwarded_data,
         }
     } else if remaining_hops == 1 {
         // Exactly 1 hop: strip transport headers, convert to Type1 broadcast
@@ -687,7 +737,7 @@ async fn handle_transport_packet<'a>(
             destination: packet.destination,
             transport: None,
             context: packet.context,
-            data: packet.data,
+            data: forwarded_data,
         }
     } else {
         // remaining_hops == 0: destination directly reachable, keep original header format
@@ -704,7 +754,7 @@ async fn handle_transport_packet<'a>(
             destination: packet.destination,
             transport: packet.transport,
             context: packet.context,
-            data: packet.data,
+            data: forwarded_data,
         }
     };
 
@@ -1244,6 +1294,11 @@ async fn manage_transport(
                             log::trace!("tp: << rx({}) = {} {}", message.address, packet, packet.hash());
                         }
 
+                        if let Some(cached_packet) = handler.handle_cache_request(&packet).await {
+                            handler.send_packet(cached_packet).await;
+                            continue;
+                        }
+
                         if !handler.filter_duplicate_packets(&packet).await {
                             log::debug!(
                                 "tp({}): dropping duplicate packet: dst={}, ctx={:?}, type={:?}",
@@ -1253,6 +1308,10 @@ async fn manage_transport(
                                 packet.header.packet_type
                             );
                             continue;
+                        }
+
+                        if TransportHandler::should_cache_packet(&packet) {
+                            handler.packet_cache.lock().await.store_packet(&packet);
                         }
 
                         if handler.config.broadcast && packet.header.packet_type != PacketType::Announce {

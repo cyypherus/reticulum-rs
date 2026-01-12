@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::time::{Duration, Instant};
 
 use crate::hash::AddressHash;
@@ -8,22 +9,46 @@ use crate::packet::{
     PropagationType,
 };
 
+const PATHFINDER_R: u8 = 1;
+const PATHFINDER_G: Duration = Duration::from_secs(5);
+const PATHFINDER_RW_MS: u64 = 500;
+const LOCAL_REBROADCASTS_MAX: u8 = 2;
+
+fn random_window_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_millis() as u64 % PATHFINDER_RW_MS)
+        .unwrap_or(0)
+}
+
 pub struct AnnounceEntry {
     pub packet: Packet,
     pub timestamp: Instant,
-    pub timeout: Instant,
+    pub retransmit_timeout: Instant,
     pub received_from: AddressHash,
     pub retries: u8,
+    pub local_rebroadcasts: u8,
     pub hops: u8,
 }
 
 impl AnnounceEntry {
+    pub fn is_complete(&self) -> bool {
+        self.retries > PATHFINDER_R || self.local_rebroadcasts >= LOCAL_REBROADCASTS_MAX
+    }
+
     pub fn retransmit(&mut self, transport_id: &AddressHash) -> Option<(AddressHash, Packet)> {
-        if self.retries == 0 || Instant::now() >= self.timeout {
+        if self.is_complete() {
             return None;
         }
 
-        self.retries = self.retries.saturating_sub(1);
+        let now = Instant::now();
+        if now < self.retransmit_timeout {
+            return None;
+        }
+
+        self.retries += 1;
+        self.local_rebroadcasts += 1;
+        self.retransmit_timeout = now + PATHFINDER_G + Duration::from_millis(random_window_ms());
 
         let new_packet = Packet {
             header: Header {
@@ -35,8 +60,8 @@ impl AnnounceEntry {
                 hops: self.hops,
             },
             ifac: None,
-            destination: self.packet.destination, // TODO
-            transport: Some(transport_id.clone()),
+            destination: self.packet.destination,
+            transport: Some(*transport_id),
             context: PacketContext::None,
             data: self.packet.data,
         };
@@ -69,9 +94,10 @@ impl AnnounceTable {
         let entry = AnnounceEntry {
             packet: announce.clone(),
             timestamp: now,
-            timeout: now + Duration::from_secs(60), // TODO
+            retransmit_timeout: now + PATHFINDER_G + Duration::from_millis(random_window_ms()),
             received_from,
-            retries: 20, // TODO
+            retries: 0,
+            local_rebroadcasts: 0,
             hops,
         };
 
@@ -103,10 +129,10 @@ impl AnnounceTable {
         let mut completed = vec![];
 
         for (destination, ref mut entry) in &mut self.map {
-            if let Some(pair) = entry.retransmit(transport_id) {
+            if entry.is_complete() {
+                completed.push(*destination);
+            } else if let Some(pair) = entry.retransmit(transport_id) {
                 packets.push(pair);
-            } else {
-                completed.push(destination.clone());
             }
         }
 
