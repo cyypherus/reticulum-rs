@@ -37,10 +37,13 @@ use crate::iface::TxMessageType;
 
 use crate::packet::DestinationType;
 use crate::packet::Header;
+use crate::packet::HeaderType;
+use crate::packet::IfacFlag;
 use crate::packet::Packet;
 use crate::packet::PacketContext;
 use crate::packet::PacketDataBuffer;
 use crate::packet::PacketType;
+use crate::packet::PropagationType;
 
 mod announce_limits;
 mod announce_table;
@@ -617,6 +620,110 @@ async fn handle_proof<'a>(
     }
 }
 
+async fn handle_transport_packet<'a>(
+    packet: &Packet,
+    received_from: AddressHash,
+    handler: &mut MutexGuard<'a, TransportHandler>,
+) -> bool {
+    let transport_id = match packet.transport {
+        Some(id) => id,
+        None => return false,
+    };
+
+    if packet.header.packet_type == PacketType::Announce {
+        return false;
+    }
+
+    let our_hash = handler.config.identity.address_hash();
+    if transport_id != *our_hash {
+        return false;
+    }
+
+    let entry = match handler.path_table.next_hop_full(&packet.destination) {
+        Some(e) => e,
+        None => {
+            log::debug!(
+                "tp({}): transport packet for {} but no path to destination",
+                handler.config.name,
+                packet.destination
+            );
+            return false;
+        }
+    };
+
+    let (next_hop, outbound_iface) = entry;
+    let remaining_hops = handler.path_table.hops(&packet.destination).unwrap_or(0);
+
+    let forwarded_packet = if remaining_hops > 1 {
+        Packet {
+            header: Header {
+                ifac_flag: IfacFlag::Authenticated,
+                header_type: HeaderType::Type2,
+                propagation_type: packet.header.propagation_type,
+                destination_type: packet.header.destination_type,
+                packet_type: packet.header.packet_type,
+                hops: packet.header.hops + 1,
+            },
+            ifac: None,
+            destination: packet.destination,
+            transport: Some(next_hop),
+            context: packet.context,
+            data: packet.data,
+        }
+    } else {
+        Packet {
+            header: Header {
+                ifac_flag: IfacFlag::Authenticated,
+                header_type: HeaderType::Type1,
+                propagation_type: PropagationType::Broadcast,
+                destination_type: packet.header.destination_type,
+                packet_type: packet.header.packet_type,
+                hops: packet.header.hops + 1,
+            },
+            ifac: None,
+            destination: packet.destination,
+            transport: None,
+            context: packet.context,
+            data: packet.data,
+        }
+    };
+
+    if packet.header.packet_type == PacketType::LinkRequest {
+        handler.link_table.add(
+            packet,
+            packet.destination,
+            received_from,
+            next_hop,
+            outbound_iface,
+        );
+        handler.stats.record_link_packet_relayed();
+    } else {
+        let truncated_hash = packet.truncated_hash();
+        handler
+            .reverse_table
+            .add(truncated_hash, received_from, outbound_iface);
+    }
+
+    handler.stats.record_packet_relayed(packet.wire_size());
+
+    log::debug!(
+        "tp({}): forwarding transport packet {} -> {} via {}",
+        handler.config.name,
+        packet.destination,
+        next_hop,
+        outbound_iface
+    );
+
+    handler
+        .send(TxMessage {
+            tx_type: TxMessageType::Direct(outbound_iface),
+            packet: forwarded_packet,
+        })
+        .await;
+
+    true
+}
+
 async fn send_to_next_hop<'a>(
     packet: &Packet,
     handler: &MutexGuard<'a, TransportHandler>,
@@ -1058,7 +1165,7 @@ async fn manage_transport(
 
                         stats.record_packet_received(packet.wire_size());
 
-                        let handler = handler.lock().await;
+                        let mut handler = handler.lock().await;
 
                         if PACKET_TRACE {
                             log::trace!("tp: << rx({}) = {} {}", message.address, packet, packet.hash());
@@ -1079,6 +1186,10 @@ async fn manage_transport(
                             // TODO: remove seperate handling for announces in handle_announce.
                             // Send broadcast message expect current iface address
                             handler.send(TxMessage { tx_type: TxMessageType::Broadcast(Some(message.address)), packet }).await;
+                        }
+
+                        if retransmit && handle_transport_packet(&packet, message.address, &mut handler).await {
+                            continue;
                         }
 
                         match packet.header.packet_type {
@@ -1191,6 +1302,7 @@ async fn manage_transport(
                             .release(INTERVAL_KEEP_PACKET_CACHED);
 
                         handler.link_table.remove_stale();
+                        handler.reverse_table.cleanup();
                     },
                 }
             }
