@@ -596,7 +596,7 @@ async fn handle_proof<'a>(
         }
     }
 
-    let maybe_packet = handler.link_table.handle_proof(packet);
+    let maybe_packet = handler.link_table.handle_proof(packet, receiving_iface);
 
     if let Some((packet, iface)) = maybe_packet {
         handler.stats.record_proof_relayed();
@@ -689,12 +689,27 @@ async fn handle_transport_packet<'a>(
     };
 
     if packet.header.packet_type == PacketType::LinkRequest {
+        // Get the destination identity from single_out_destinations for signature validation
+        let destination_identity = match handler.single_out_destinations.get(&packet.destination) {
+            Some(dest) => dest.blocking_lock().identity,
+            None => {
+                log::debug!(
+                    "tp({}): dropping link request for {} - no identity available (announce not received)",
+                    handler.config.name,
+                    packet.destination
+                );
+                return false;
+            }
+        };
+
         handler.link_table.add(
             packet,
             packet.destination,
+            destination_identity,
             received_from,
             next_hop,
             outbound_iface,
+            remaining_hops,
         );
         handler.stats.record_link_packet_relayed();
     } else {
@@ -978,15 +993,19 @@ async fn handle_link_request_as_intermediate<'a>(
     received_from: AddressHash,
     next_hop: AddressHash,
     next_hop_iface: AddressHash,
+    destination_identity: crate::identity::Identity,
+    remaining_hops: u8,
     packet: &Packet,
     mut handler: MutexGuard<'a, TransportHandler>,
 ) {
     handler.link_table.add(
         packet,
         packet.destination,
+        destination_identity,
         received_from,
         next_hop,
         next_hop_iface,
+        remaining_hops,
     );
 
     send_to_next_hop(packet, &handler, None).await;
@@ -1010,6 +1029,20 @@ async fn handle_link_request<'a>(
 
         handle_link_request_as_destination(destination, packet, handler).await;
     } else if let Some(entry) = handler.path_table.next_hop_full(&packet.destination) {
+        // Get the destination identity from single_out_destinations
+        // This was populated when we received the announce for this destination
+        let destination_identity = match handler.single_out_destinations.get(&packet.destination) {
+            Some(dest) => dest.blocking_lock().identity,
+            None => {
+                log::debug!(
+                    "tp({}): dropping link request for {} - no identity available (announce not received)",
+                    handler.config.name,
+                    packet.destination
+                );
+                return;
+            }
+        };
+
         log::trace!(
             "tp({}): handle link request for remote destination {}",
             handler.config.name,
@@ -1017,7 +1050,17 @@ async fn handle_link_request<'a>(
         );
 
         let (next_hop, next_iface) = entry;
-        handle_link_request_as_intermediate(iface, next_hop, next_iface, packet, handler).await;
+        let remaining_hops = handler.path_table.hops(&packet.destination).unwrap_or(0);
+        handle_link_request_as_intermediate(
+            iface,
+            next_hop,
+            next_iface,
+            destination_identity,
+            remaining_hops,
+            packet,
+            handler,
+        )
+        .await;
     } else {
         log::trace!(
             "tp({}): dropping link request to unknown destination {}",
