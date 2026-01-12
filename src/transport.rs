@@ -4,9 +4,11 @@ use announce_table::AnnounceTable;
 use link_table::LinkTable;
 use packet_cache::PacketCache;
 use path_table::PathTable;
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use std::collections::HashMap;
 use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
@@ -96,6 +98,21 @@ pub struct AnnounceEvent {
     pub app_data: PacketDataBuffer,
 }
 
+enum TransportCommand {
+    SendPacket(Packet),
+    SendAnnounce(Packet),
+    RequestPath(AddressHash),
+    HasPath(AddressHash, oneshot::Sender<bool>),
+    PathHops(AddressHash, oneshot::Sender<Option<u8>>),
+    GetLink(DestinationDesc, oneshot::Sender<Arc<Mutex<Link>>>),
+    AddDestination(
+        PrivateIdentity,
+        DestinationName,
+        oneshot::Sender<Arc<Mutex<SingleInputDestination>>>,
+    ),
+    HasDestination(AddressHash, oneshot::Sender<bool>),
+}
+
 struct TransportHandler {
     config: TransportConfig,
     iface_manager: Arc<Mutex<InterfaceManager>>,
@@ -125,11 +142,12 @@ struct TransportHandler {
 
 pub struct Transport {
     name: String,
+    cmd_tx: mpsc::Sender<TransportCommand>,
+    announce_tx: broadcast::Sender<AnnounceEvent>,
     link_in_event_tx: broadcast::Sender<LinkEventData>,
     link_out_event_tx: broadcast::Sender<LinkEventData>,
     received_data_tx: broadcast::Sender<ReceivedData>,
     iface_messages_tx: broadcast::Sender<RxMessage>,
-    handler: Arc<Mutex<TransportHandler>>,
     iface_manager: Arc<Mutex<InterfaceManager>>,
     stats: Arc<TransportStats>,
     cancel: CancellationToken,
@@ -171,10 +189,11 @@ impl Transport {
         let (link_out_event_tx, _) = tokio::sync::broadcast::channel(16);
         let (received_data_tx, _) = tokio::sync::broadcast::channel(16);
         let (iface_messages_tx, _) = tokio::sync::broadcast::channel(16);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<TransportCommand>(64);
 
-        let iface_manager = InterfaceManager::new(16);
+        let mut iface_manager = InterfaceManager::new(16);
 
-        let rx_receiver = iface_manager.receiver();
+        let rx_receiver = iface_manager.take_receiver();
 
         let iface_manager = Arc::new(Mutex::new(iface_manager));
 
@@ -196,7 +215,7 @@ impl Transport {
             in_links: HashMap::new(),
             packet_cache: Mutex::new(PacketCache::new()),
             stats: stats.clone(),
-            announce_tx,
+            announce_tx: announce_tx.clone(),
             link_in_event_tx: link_in_event_tx.clone(),
             received_data_tx: received_data_tx.clone(),
             cancel: cancel.clone(),
@@ -207,47 +226,23 @@ impl Transport {
             tokio::spawn(manage_transport(
                 handler,
                 rx_receiver,
+                cmd_rx,
+                link_out_event_tx.clone(),
                 iface_messages_tx.clone(),
-            ))
-        };
+            ));
+        }
 
         Self {
             name,
+            cmd_tx,
+            announce_tx,
             iface_manager,
             link_in_event_tx,
             link_out_event_tx,
             received_data_tx,
             iface_messages_tx,
-            handler,
             stats,
             cancel,
-        }
-    }
-
-    pub async fn outbound(&self, packet: &Packet) {
-        let mut handler = self.handler.lock().await;
-        let (routed_packet, maybe_iface) = handler.path_table.handle_packet(packet);
-
-        if let Some(iface) = maybe_iface {
-            // We have a known path - send directly to the next hop
-            log::debug!(
-                "tp({}): outbound routed {:?} to {} via {}",
-                handler.config.name,
-                packet.header.packet_type,
-                packet.destination,
-                iface
-            );
-            drop(handler);
-            self.send_direct(iface, routed_packet).await;
-        } else {
-            // No known path - broadcast
-            log::debug!(
-                "tp({}): outbound broadcast {:?} to {}",
-                handler.config.name,
-                packet.header.packet_type,
-                packet.destination
-            );
-            handler.send_packet(*packet).await;
         }
     }
 
@@ -259,17 +254,12 @@ impl Transport {
         self.iface_messages_tx.subscribe()
     }
 
-    pub async fn recv_announces(&self) -> broadcast::Receiver<AnnounceEvent> {
-        self.handler.lock().await.announce_tx.subscribe()
+    pub fn recv_announces(&self) -> broadcast::Receiver<AnnounceEvent> {
+        self.announce_tx.subscribe()
     }
 
     pub async fn send_packet(&self, packet: Packet) {
-        // Route link packets through path table for multi-hop destinations
-        if packet.header.destination_type == DestinationType::Link {
-            self.outbound(&packet).await;
-        } else {
-            self.handler.lock().await.send_packet(packet).await;
-        }
+        let _ = self.cmd_tx.send(TransportCommand::SendPacket(packet)).await;
     }
 
     pub async fn send_announce(
@@ -277,153 +267,15 @@ impl Transport {
         destination: &Arc<Mutex<SingleInputDestination>>,
         app_data: Option<&[u8]>,
     ) {
-        self.handler
+        let packet = destination
             .lock()
             .await
-            .send_packet(
-                destination
-                    .lock()
-                    .await
-                    .announce(OsRng, app_data)
-                    .expect("valid announce packet"),
-            )
+            .announce(OsRng, app_data)
+            .expect("valid announce packet");
+        let _ = self
+            .cmd_tx
+            .send(TransportCommand::SendAnnounce(packet))
             .await;
-    }
-
-    pub async fn send_broadcast(&self, packet: Packet, from_iface: Option<AddressHash>) {
-        self.handler
-            .lock()
-            .await
-            .send(TxMessage {
-                tx_type: TxMessageType::Broadcast(from_iface),
-                packet,
-            })
-            .await;
-    }
-
-    pub async fn send_direct(&self, addr: AddressHash, packet: Packet) {
-        self.handler
-            .lock()
-            .await
-            .send(TxMessage {
-                tx_type: TxMessageType::Direct(addr),
-                packet,
-            })
-            .await;
-    }
-
-    pub async fn send_to_all_out_links(&self, payload: &[u8]) {
-        let handler = self.handler.lock().await;
-        for link in handler.out_links.values() {
-            let link = link.lock().await;
-            if link.status() == LinkStatus::Active {
-                let packet = link.data_packet(payload);
-                if let Ok(packet) = packet {
-                    handler.send_packet(packet).await;
-                }
-            }
-        }
-    }
-
-    pub async fn send_to_out_links(&self, destination: &AddressHash, payload: &[u8]) {
-        let mut count = 0usize;
-        let handler = self.handler.lock().await;
-        for link in handler.out_links.values() {
-            let link = link.lock().await;
-            if link.destination().address_hash == *destination
-                && link.status() == LinkStatus::Active
-            {
-                let packet = link.data_packet(payload);
-                if let Ok(packet) = packet {
-                    handler.send_packet(packet).await;
-                    count += 1;
-                }
-            }
-        }
-
-        if count == 0 {
-            log::trace!(
-                "tp({}): no output links for {} destination",
-                self.name,
-                destination
-            );
-        }
-    }
-
-    pub async fn send_to_in_links(&self, destination: &AddressHash, payload: &[u8]) {
-        let handler = self.handler.lock().await;
-        let mut count = 0usize;
-        for link in handler.in_links.values() {
-            let link = link.lock().await;
-
-            if link.destination().address_hash == *destination
-                && link.status() == LinkStatus::Active
-            {
-                let packet = link.data_packet(payload);
-                if let Ok(packet) = packet {
-                    handler.send_packet(packet).await;
-                    count += 1;
-                }
-            }
-        }
-
-        if count == 0 {
-            log::trace!(
-                "tp({}): no input links for {} destination",
-                self.name,
-                destination
-            );
-        }
-    }
-
-    pub async fn find_out_link(&self, link_id: &AddressHash) -> Option<Arc<Mutex<Link>>> {
-        self.handler.lock().await.out_links.get(link_id).cloned()
-    }
-
-    pub async fn find_in_link(&self, link_id: &AddressHash) -> Option<Arc<Mutex<Link>>> {
-        self.handler.lock().await.in_links.get(link_id).cloned()
-    }
-
-    pub async fn link(&self, destination: DestinationDesc) -> Arc<Mutex<Link>> {
-        let link = self
-            .handler
-            .lock()
-            .await
-            .out_links
-            .get(&destination.address_hash)
-            .cloned();
-
-        if let Some(link) = link {
-            if link.lock().await.status() != LinkStatus::Closed {
-                return link;
-            } else {
-                log::warn!("tp({}): link was closed", self.name);
-            }
-        }
-
-        let mut link = Link::new(destination, self.link_out_event_tx.clone());
-
-        let packet = link.request();
-
-        log::debug!(
-            "tp({}): create new link {} for destination {}",
-            self.name,
-            link.id(),
-            destination
-        );
-
-        let link = Arc::new(Mutex::new(link));
-
-        // Route through path table to add transport header for multi-hop destinations
-        self.outbound(&packet).await;
-
-        self.handler
-            .lock()
-            .await
-            .out_links
-            .insert(destination.address_hash, link.clone());
-
-        link
     }
 
     pub fn out_link_events(&self) -> broadcast::Receiver<LinkEventData> {
@@ -439,85 +291,76 @@ impl Transport {
     }
 
     pub async fn add_destination(
-        &mut self,
+        &self,
         identity: PrivateIdentity,
         name: DestinationName,
     ) -> Arc<Mutex<SingleInputDestination>> {
-        let destination = SingleInputDestination::new(identity, name);
-        let address_hash = destination.desc.address_hash;
-
-        log::debug!("tp({}): add destination {}", self.name, address_hash);
-
-        let destination = Arc::new(Mutex::new(destination));
-
-        self.handler
-            .lock()
-            .await
-            .single_in_destinations
-            .insert(address_hash, destination.clone());
-
-        destination
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .cmd_tx
+            .send(TransportCommand::AddDestination(identity, name, tx))
+            .await;
+        rx.await.expect("add_destination response")
     }
 
     pub async fn has_destination(&self, address: &AddressHash) -> bool {
-        self.handler.lock().await.has_destination(address)
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .cmd_tx
+            .send(TransportCommand::HasDestination(*address, tx))
+            .await;
+        rx.await.unwrap_or(false)
     }
 
     pub async fn has_path(&self, address: &AddressHash) -> bool {
-        self.handler
-            .lock()
+        let (tx, rx) = oneshot::channel();
+        log::debug!("tp: sending HasPath command for {}", address);
+        match self
+            .cmd_tx
+            .send(TransportCommand::HasPath(*address, tx))
             .await
-            .path_table
-            .next_hop(address)
-            .is_some()
+        {
+            Ok(_) => log::debug!("tp: HasPath command sent successfully"),
+            Err(e) => {
+                log::error!("tp: failed to send HasPath command: {}", e);
+                return false;
+            }
+        }
+        match rx.await {
+            Ok(result) => {
+                log::debug!("tp: HasPath result: {}", result);
+                result
+            }
+            Err(e) => {
+                log::error!("tp: HasPath response error: {}", e);
+                false
+            }
+        }
     }
 
     pub async fn path_hops(&self, address: &AddressHash) -> Option<u8> {
-        self.handler.lock().await.path_table.hops(address)
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .cmd_tx
+            .send(TransportCommand::PathHops(*address, tx))
+            .await;
+        rx.await.ok().flatten()
     }
 
     pub async fn request_path(&self, destination_hash: &AddressHash) {
-        use crate::hash::Hash;
-        use crate::packet::PropagationType;
-        use rand_core::RngCore;
-
-        let path_request_dest = DestinationName::new("rnstransport", "path.request");
-        let name_hash = path_request_dest.as_name_hash_slice();
-        let dest_hash = AddressHash::new_from_hash(&Hash::new_from_slice(name_hash));
-
-        let mut random_bytes = [0u8; 16];
-        OsRng.fill_bytes(&mut random_bytes);
-        let request_tag = Hash::new_from_slice(&random_bytes);
-
-        let mut data = PacketDataBuffer::new();
-        data.safe_write(destination_hash.as_slice());
-        data.safe_write(&request_tag.as_slice()[..16]);
-
-        let packet = Packet {
-            header: Header {
-                destination_type: DestinationType::Plain,
-                packet_type: PacketType::Data,
-                propagation_type: PropagationType::Broadcast,
-                ..Default::default()
-            },
-            ifac: None,
-            destination: dest_hash,
-            transport: None,
-            context: PacketContext::None,
-            data,
-        };
-
-        log::debug!(
-            "tp({}): sending path request for {}",
-            self.name,
-            destination_hash
-        );
-
-        self.handler.lock().await.send_packet(packet).await;
+        let _ = self
+            .cmd_tx
+            .send(TransportCommand::RequestPath(*destination_hash))
+            .await;
     }
 
-    pub fn get_handler(&self) -> Arc<Mutex<TransportHandler>> {
-        self.handler.clone()
+    pub async fn link(&self, destination: DestinationDesc) -> Arc<Mutex<Link>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .cmd_tx
+            .send(TransportCommand::GetLink(destination, tx))
+            .await;
+        rx.await.expect("link response")
     }
 
     pub fn stats(&self) -> Arc<TransportStats> {
@@ -528,6 +371,144 @@ impl Transport {
 impl Drop for Transport {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+async fn process_command(
+    handler: &Arc<Mutex<TransportHandler>>,
+    cmd: TransportCommand,
+    link_out_event_tx: &broadcast::Sender<LinkEventData>,
+) {
+    log::debug!("tp: process_command acquiring handler lock");
+    let mut h = handler.lock().await;
+    log::debug!("tp: process_command got handler lock");
+    match cmd {
+        TransportCommand::SendPacket(packet) => {
+            log::debug!("tp: SendPacket command for {:?}", packet.header.packet_type);
+            if packet.header.destination_type == DestinationType::Link {
+                let (routed_packet, maybe_iface) = h.path_table.handle_packet(&packet);
+                if let Some(iface) = maybe_iface {
+                    h.send(TxMessage {
+                        tx_type: TxMessageType::Direct(iface),
+                        packet: routed_packet,
+                    })
+                    .await;
+                } else {
+                    h.send_packet(packet).await;
+                }
+            } else {
+                h.send_packet(packet).await;
+            }
+        }
+        TransportCommand::SendAnnounce(packet) => {
+            h.send_packet(packet).await;
+        }
+        TransportCommand::RequestPath(destination_hash) => {
+            log::debug!("tp: RequestPath for {}", destination_hash);
+            let path_request_dest = DestinationName::new("rnstransport", "path.request");
+            let name_hash = path_request_dest.as_name_hash_slice();
+            let dest_hash = AddressHash::new_from_hash(&Hash::new_from_slice(name_hash));
+
+            let mut random_bytes = [0u8; 16];
+            OsRng.fill_bytes(&mut random_bytes);
+            let request_tag = Hash::new_from_slice(&random_bytes);
+
+            let mut data = PacketDataBuffer::new();
+            data.safe_write(destination_hash.as_slice());
+            data.safe_write(&request_tag.as_slice()[..16]);
+
+            let packet = Packet {
+                header: Header {
+                    destination_type: DestinationType::Plain,
+                    packet_type: PacketType::Data,
+                    propagation_type: PropagationType::Broadcast,
+                    ..Default::default()
+                },
+                ifac: None,
+                destination: dest_hash,
+                transport: None,
+                context: PacketContext::None,
+                data,
+            };
+
+            log::debug!(
+                "tp({}): sending path request for {}",
+                h.config.name,
+                destination_hash
+            );
+            h.send_packet(packet).await;
+        }
+        TransportCommand::GetLink(destination, tx) => {
+            let existing = h.out_links.get(&destination.address_hash).cloned();
+            let link = if let Some(link) = existing {
+                if link.lock().await.status() != LinkStatus::Closed {
+                    link
+                } else {
+                    log::warn!("tp({}): link was closed, creating new", h.config.name);
+                    let mut new_link = Link::new(destination, link_out_event_tx.clone());
+                    let packet = new_link.request();
+                    let link = Arc::new(Mutex::new(new_link));
+                    let (routed_packet, maybe_iface) = h.path_table.handle_packet(&packet);
+                    if let Some(iface) = maybe_iface {
+                        h.send(TxMessage {
+                            tx_type: TxMessageType::Direct(iface),
+                            packet: routed_packet,
+                        })
+                        .await;
+                    } else {
+                        h.send_packet(packet).await;
+                    }
+                    h.out_links.insert(destination.address_hash, link.clone());
+                    link
+                }
+            } else {
+                let mut new_link = Link::new(destination, link_out_event_tx.clone());
+                let packet = new_link.request();
+                log::debug!(
+                    "tp({}): create new link {} for destination {}",
+                    h.config.name,
+                    new_link.id(),
+                    destination
+                );
+                let link = Arc::new(Mutex::new(new_link));
+                let (routed_packet, maybe_iface) = h.path_table.handle_packet(&packet);
+                if let Some(iface) = maybe_iface {
+                    h.send(TxMessage {
+                        tx_type: TxMessageType::Direct(iface),
+                        packet: routed_packet,
+                    })
+                    .await;
+                } else {
+                    h.send_packet(packet).await;
+                }
+                h.out_links.insert(destination.address_hash, link.clone());
+                link
+            };
+            let _ = tx.send(link);
+        }
+        TransportCommand::AddDestination(identity, name, tx) => {
+            let destination = SingleInputDestination::new(identity, name);
+            let address_hash = destination.desc.address_hash;
+            log::debug!("tp({}): add destination {}", h.config.name, address_hash);
+            let destination = Arc::new(Mutex::new(destination));
+            h.single_in_destinations
+                .insert(address_hash, destination.clone());
+            let _ = tx.send(destination);
+        }
+        TransportCommand::HasPath(address, tx) => {
+            let result = h.path_table.next_hop(&address).is_some();
+            log::debug!("tp: HasPath {} = {}", address, result);
+            let _ = tx.send(result);
+        }
+        TransportCommand::PathHops(address, tx) => {
+            let result = h.path_table.hops(&address);
+            log::debug!("tp: PathHops {} = {:?}", address, result);
+            let _ = tx.send(result);
+        }
+        TransportCommand::HasDestination(address, tx) => {
+            let result = h.has_destination(&address);
+            let _ = tx.send(result);
+        }
     }
 }
 
@@ -761,7 +742,7 @@ async fn handle_transport_packet<'a>(
     if packet.header.packet_type == PacketType::LinkRequest {
         // Get the destination identity from single_out_destinations for signature validation
         let destination_identity = match handler.single_out_destinations.get(&packet.destination) {
-            Some(dest) => dest.blocking_lock().identity,
+            Some(dest) => dest.lock().await.identity,
             None => {
                 log::debug!(
                     "tp({}): dropping link request for {} - no identity available (announce not received)",
@@ -1105,7 +1086,7 @@ async fn handle_link_request<'a>(
         // Get the destination identity from single_out_destinations
         // This was populated when we received the announce for this destination
         let destination_identity = match handler.single_out_destinations.get(&packet.destination) {
-            Some(dest) => dest.blocking_lock().identity,
+            Some(dest) => dest.lock().await.identity,
             None => {
                 log::debug!(
                     "tp({}): dropping link request for {} - no identity available (announce not received)",
@@ -1253,7 +1234,9 @@ fn create_retransmit_packet(packet: &Packet) -> Packet {
 
 async fn manage_transport(
     handler: Arc<Mutex<TransportHandler>>,
-    rx_receiver: Arc<Mutex<InterfaceRxReceiver>>,
+    mut rx_receiver: InterfaceRxReceiver,
+    mut cmd_rx: mpsc::Receiver<TransportCommand>,
+    link_out_event_tx: broadcast::Sender<LinkEventData>,
     iface_messages_tx: broadcast::Sender<RxMessage>,
 ) {
     let cancel = handler.lock().await.cancel.clone();
@@ -1271,22 +1254,24 @@ async fn manage_transport(
         );
 
         tokio::spawn(async move {
+            log::info!("tp: main loop starting");
             loop {
-                let mut rx_receiver = rx_receiver.lock().await;
-
-                if cancel.is_cancelled() {
-                    break;
-                }
-
                 tokio::select! {
-                    _ = cancel.cancelled() => {
-                        break;
-                    },
-                    Some(message) = rx_receiver.recv() => {
+                    _ = cancel.cancelled() => break,
+                    cmd = cmd_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            log::warn!("tp: command channel closed");
+                            break;
+                        };
+                        log::debug!("tp: processing command {:?}", std::mem::discriminant(&cmd));
+                        process_command(&handler, cmd, &link_out_event_tx).await;
+                    }
+                    message = rx_receiver.recv() => {
+                        log::trace!("tp: rx_receiver branch fired, message={:?}", message.is_some());
+                        let Some(message) = message else { continue };
                         let _ = iface_messages_tx.send(message);
 
                         let packet = message.packet;
-
                         stats.record_packet_received(packet.wire_size());
 
                         let mut handler = handler.lock().await;
@@ -1316,8 +1301,6 @@ async fn manage_transport(
                         }
 
                         if handler.config.broadcast && packet.header.packet_type != PacketType::Announce {
-                            // TODO: remove seperate handling for announces in handle_announce.
-                            // Send broadcast message expect current iface address
                             handler.send(TxMessage { tx_type: TxMessageType::Broadcast(Some(message.address)), packet }).await;
                         }
 
@@ -1340,7 +1323,7 @@ async fn manage_transport(
                             PacketType::Data => handle_data(&packet, handler, message.address).await,
                         }
                     }
-                };
+                }
             }
         })
     };

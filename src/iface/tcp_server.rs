@@ -94,10 +94,10 @@ impl TcpServer {
                                 addr
                             );
 
-                            let mut iface_manager = iface_manager.lock().await;
-
-                            iface_manager.spawn(
+                            iface_manager.lock().await.spawn(
                                 TcpClient::new_from_stream(client.1.to_string(), client.0),
+                                client.1.to_string(),
+                                iface_manager.clone(),
                                 TcpClient::spawn,
                             );
                         }

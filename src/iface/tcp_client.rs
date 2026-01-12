@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::buffer::{InputBuffer, OutputBuffer};
@@ -15,7 +16,7 @@ use tokio::io::AsyncReadExt;
 use alloc::string::String;
 
 use super::hdlc::Hdlc;
-use super::{Interface, InterfaceContext};
+use super::{Interface, InterfaceContext, InterfaceManager, UnregisteredInterface};
 
 // TODO: Configure via features
 const PACKET_TRACE: bool = true;
@@ -40,7 +41,11 @@ impl TcpClient {
         }
     }
 
-    pub async fn spawn(context: InterfaceContext<TcpClient>) {
+    pub async fn spawn(
+        context: InterfaceContext<TcpClient>,
+        iface_manager: Arc<Mutex<InterfaceManager>>,
+        unreg: UnregisteredInterface,
+    ) {
         let iface_stop = context.channel.stop.clone();
         let addr = { context.inner.lock().unwrap().addr.clone() };
         let iface_address = context.channel.address;
@@ -48,6 +53,8 @@ impl TcpClient {
 
         let (rx_channel, tx_channel) = context.channel.split();
         let tx_channel = Arc::new(tokio::sync::Mutex::new(tx_channel));
+
+        let mut unreg = Some(unreg);
 
         let mut running = true;
         loop {
@@ -80,6 +87,10 @@ impl TcpClient {
             let (read_stream, write_stream) = stream.into_split();
 
             log::info!("tcp_client connected to <{}>", addr);
+
+            if let Some(unreg) = unreg.take() {
+                iface_manager.lock().await.register(unreg);
+            }
 
             const BUFFER_SIZE: usize = core::mem::size_of::<Packet>() * 2;
 
@@ -128,7 +139,9 @@ impl TcpClient {
                                                             if PACKET_TRACE {
                                                                 log::trace!("tcp_client: rx << ({}) {}", iface_address, packet);
                                                             }
-                                                            let _ = rx_channel.send(RxMessage { address: iface_address, packet }).await;
+                                                            if let Err(e) = rx_channel.send(RxMessage { address: iface_address, packet }).await {
+                                                                log::error!("tcp_client: failed to send to rx_channel: {}", e);
+                                                            }
                                                         } else {
                                                             log::warn!("tcp_client: couldn't decode packet");
                                                         }

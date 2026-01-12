@@ -7,6 +7,7 @@ pub mod udp;
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use tokio::sync::Mutex as TokioMutex;
 
 use tokio::sync::mpsc;
 use tokio::task;
@@ -85,8 +86,23 @@ pub trait Interface {
 
 struct LocalInterface {
     address: AddressHash,
+    name: String,
     tx_send: InterfaceTxSender,
     stop: CancellationToken,
+}
+
+pub struct UnregisteredInterface {
+    pub address: AddressHash,
+    name: String,
+    tx_send: InterfaceTxSender,
+    stop: CancellationToken,
+}
+
+#[derive(Debug, Clone)]
+pub struct InterfaceInfo {
+    pub address: AddressHash,
+    pub name: String,
+    pub connected: bool,
 }
 
 pub struct InterfaceContext<T: Interface> {
@@ -97,7 +113,7 @@ pub struct InterfaceContext<T: Interface> {
 
 pub struct InterfaceManager {
     counter: usize,
-    rx_recv: Arc<tokio::sync::Mutex<InterfaceRxReceiver>>,
+    rx_recv: Option<InterfaceRxReceiver>,
     rx_send: InterfaceRxSender,
     cancel: CancellationToken,
     ifaces: Vec<LocalInterface>,
@@ -106,18 +122,21 @@ pub struct InterfaceManager {
 impl InterfaceManager {
     pub fn new(rx_cap: usize) -> Self {
         let (rx_send, rx_recv) = InterfaceChannel::make_rx_channel(rx_cap);
-        let rx_recv = Arc::new(tokio::sync::Mutex::new(rx_recv));
 
         Self {
             counter: 0,
-            rx_recv,
+            rx_recv: Some(rx_recv),
             rx_send,
             cancel: CancellationToken::new(),
             ifaces: Vec::new(),
         }
     }
 
-    pub fn new_channel(&mut self, tx_cap: usize) -> InterfaceChannel {
+    pub fn new_channel(
+        &mut self,
+        tx_cap: usize,
+        name: String,
+    ) -> (InterfaceChannel, UnregisteredInterface) {
         self.counter += 1;
 
         let counter_bytes = self.counter.to_le_bytes();
@@ -129,22 +148,47 @@ impl InterfaceManager {
 
         let stop = CancellationToken::new();
 
-        self.ifaces.push(LocalInterface {
-            address,
-            tx_send,
-            stop: stop.clone(),
-        });
-
-        InterfaceChannel {
+        let channel = InterfaceChannel {
             rx_channel: self.rx_send.clone(),
             tx_channel: tx_recv,
             address,
+            stop: stop.clone(),
+        };
+
+        let unreg = UnregisteredInterface {
+            address,
+            name,
+            tx_send,
             stop,
-        }
+        };
+
+        (channel, unreg)
     }
 
-    pub fn new_context<T: Interface>(&mut self, inner: T) -> InterfaceContext<T> {
-        let channel = self.new_channel(1);
+    pub fn register(&mut self, unreg: UnregisteredInterface) {
+        log::debug!("iface: register {}", unreg.address);
+        self.ifaces.push(LocalInterface {
+            address: unreg.address,
+            name: unreg.name,
+            tx_send: unreg.tx_send,
+            stop: unreg.stop,
+        });
+    }
+
+    pub fn interfaces(&self) -> impl Iterator<Item = InterfaceInfo> + '_ {
+        self.ifaces.iter().map(|i| InterfaceInfo {
+            address: i.address,
+            name: i.name.clone(),
+            connected: !i.stop.is_cancelled(),
+        })
+    }
+
+    pub fn new_context<T: Interface>(
+        &mut self,
+        inner: T,
+        name: String,
+    ) -> (InterfaceContext<T>, UnregisteredInterface) {
+        let (channel, unreg) = self.new_channel(1, name);
 
         let inner = Arc::new(Mutex::new(inner));
 
@@ -154,25 +198,35 @@ impl InterfaceManager {
             cancel: self.cancel.clone(),
         };
 
-        context
+        (context, unreg)
     }
 
-    pub fn spawn<T: Interface, F, R>(&mut self, inner: T, worker: F) -> AddressHash
+    pub fn spawn<T: Interface, F, R>(
+        &mut self,
+        inner: T,
+        name: String,
+        iface_manager: Arc<TokioMutex<InterfaceManager>>,
+        worker: F,
+    ) -> AddressHash
     where
-        F: FnOnce(InterfaceContext<T>) -> R,
+        F: FnOnce(
+            InterfaceContext<T>,
+            Arc<TokioMutex<InterfaceManager>>,
+            UnregisteredInterface,
+        ) -> R,
         R: std::future::Future<Output = ()> + Send + 'static,
         R::Output: Send + 'static,
     {
-        let context = self.new_context(inner);
+        let (context, unreg) = self.new_context(inner, name);
         let address = context.channel.address().clone();
 
-        task::spawn(worker(context));
+        task::spawn(worker(context, iface_manager, unreg));
 
         address
     }
 
-    pub fn receiver(&self) -> Arc<tokio::sync::Mutex<InterfaceRxReceiver>> {
-        self.rx_recv.clone()
+    pub fn take_receiver(&mut self) -> InterfaceRxReceiver {
+        self.rx_recv.take().expect("receiver already taken")
     }
 
     pub fn cleanup(&mut self) {
@@ -180,6 +234,11 @@ impl InterfaceManager {
     }
 
     pub async fn send(&self, message: TxMessage) {
+        let mut sent_count = 0;
+        log::trace!(
+            "iface_mgr: send() called, ifaces.len()={}",
+            self.ifaces.len()
+        );
         for iface in &self.ifaces {
             let should_send = match message.tx_type {
                 TxMessageType::Broadcast(address) => {
@@ -193,10 +252,30 @@ impl InterfaceManager {
                 TxMessageType::Direct(address) => address == iface.address,
             };
 
-            if should_send && !iface.stop.is_cancelled() {
+            let is_cancelled = iface.stop.is_cancelled();
+            log::trace!(
+                "iface_mgr: iface {} should_send={} cancelled={}",
+                iface.address,
+                should_send,
+                is_cancelled
+            );
+
+            if should_send && !is_cancelled {
+                log::trace!(
+                    "iface_mgr: sending {:?} to iface {}",
+                    message.packet.header.packet_type,
+                    iface.address
+                );
                 let _ = iface.tx_send.send(message.clone()).await;
+                sent_count += 1;
             }
         }
+        log::debug!(
+            "iface_mgr: sent {:?} to {}/{} interfaces",
+            message.packet.header.packet_type,
+            sent_count,
+            self.ifaces.len()
+        );
     }
 }
 
