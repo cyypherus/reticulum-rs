@@ -47,6 +47,11 @@ mod announce_table;
 mod link_table;
 mod packet_cache;
 mod path_table;
+mod reverse_table;
+mod stats;
+
+use reverse_table::ReverseTable;
+pub use stats::{TransportStats, TransportStatsSnapshot};
 
 // TODO: Configure via features
 const PACKET_TRACE: bool = false;
@@ -94,6 +99,7 @@ struct TransportHandler {
     path_table: PathTable,
     announce_table: AnnounceTable,
     link_table: LinkTable,
+    reverse_table: ReverseTable,
     single_in_destinations: HashMap<AddressHash, Arc<Mutex<SingleInputDestination>>>,
     single_out_destinations: HashMap<AddressHash, Arc<Mutex<SingleOutputDestination>>>,
 
@@ -103,6 +109,8 @@ struct TransportHandler {
     in_links: HashMap<AddressHash, Arc<Mutex<Link>>>,
 
     packet_cache: Mutex<PacketCache>,
+
+    stats: Arc<TransportStats>,
 
     link_in_event_tx: broadcast::Sender<LinkEventData>,
     received_data_tx: broadcast::Sender<ReceivedData>,
@@ -118,6 +126,7 @@ pub struct Transport {
     iface_messages_tx: broadcast::Sender<RxMessage>,
     handler: Arc<Mutex<TransportHandler>>,
     iface_manager: Arc<Mutex<InterfaceManager>>,
+    stats: Arc<TransportStats>,
     cancel: CancellationToken,
 }
 
@@ -164,6 +173,8 @@ impl Transport {
 
         let iface_manager = Arc::new(Mutex::new(iface_manager));
 
+        let stats = Arc::new(TransportStats::new());
+
         let cancel = CancellationToken::new();
         let name = config.name.clone();
         let handler = Arc::new(Mutex::new(TransportHandler {
@@ -171,6 +182,7 @@ impl Transport {
             iface_manager: iface_manager.clone(),
             announce_table: AnnounceTable::new(),
             link_table: LinkTable::new(),
+            reverse_table: ReverseTable::new(),
             path_table: PathTable::new(),
             single_in_destinations: HashMap::new(),
             single_out_destinations: HashMap::new(),
@@ -178,6 +190,7 @@ impl Transport {
             out_links: HashMap::new(),
             in_links: HashMap::new(),
             packet_cache: Mutex::new(PacketCache::new()),
+            stats: stats.clone(),
             announce_tx,
             link_in_event_tx: link_in_event_tx.clone(),
             received_data_tx: received_data_tx.clone(),
@@ -201,6 +214,7 @@ impl Transport {
             received_data_tx,
             iface_messages_tx,
             handler,
+            stats,
             cancel,
         }
     }
@@ -498,8 +512,11 @@ impl Transport {
     }
 
     pub fn get_handler(&self) -> Arc<Mutex<TransportHandler>> {
-        // direct access to handler for testing purposes
         self.handler.clone()
+    }
+
+    pub fn stats(&self) -> Arc<TransportStats> {
+        self.stats.clone()
     }
 }
 
@@ -520,6 +537,7 @@ impl TransportHandler {
     }
 
     async fn send(&self, message: TxMessage) {
+        self.stats.record_packet_sent(message.packet.wire_size());
         self.packet_cache.lock().await.update(&message.packet);
         self.iface_manager.lock().await.send(message).await;
     }
@@ -553,7 +571,11 @@ impl TransportHandler {
     }
 }
 
-async fn handle_proof<'a>(packet: &Packet, mut handler: MutexGuard<'a, TransportHandler>) {
+async fn handle_proof<'a>(
+    packet: &Packet,
+    mut handler: MutexGuard<'a, TransportHandler>,
+    receiving_iface: AddressHash,
+) {
     log::trace!(
         "tp({}): handle proof for {}",
         handler.config.name,
@@ -574,6 +596,18 @@ async fn handle_proof<'a>(packet: &Packet, mut handler: MutexGuard<'a, Transport
     let maybe_packet = handler.link_table.handle_proof(packet);
 
     if let Some((packet, iface)) = maybe_packet {
+        handler.stats.record_proof_relayed();
+        handler
+            .send(TxMessage {
+                tx_type: TxMessageType::Direct(iface),
+                packet,
+            })
+            .await;
+        return;
+    }
+
+    if let Some((packet, iface)) = handler.reverse_table.handle_proof(packet, receiving_iface) {
+        handler.stats.record_proof_relayed();
         handler
             .send(TxMessage {
                 tx_type: TxMessageType::Direct(iface),
@@ -717,6 +751,8 @@ async fn handle_announce<'a>(
     mut handler: MutexGuard<'a, TransportHandler>,
     iface: AddressHash,
 ) {
+    handler.stats.record_announce_received();
+
     if let Some(blocked_until) = handler.announce_limits.check(&packet.destination) {
         log::info!(
             "tp({}): too many announces from {}, blocked for {} seconds",
@@ -764,6 +800,7 @@ async fn handle_announce<'a>(
             if let Some((recv_from, packet)) =
                 handler.announce_table.new_packet(&dest_hash, &transport_id)
             {
+                handler.stats.record_announce_relayed();
                 handler
                     .send(TxMessage {
                         tx_type: TxMessageType::Broadcast(Some(recv_from)),
@@ -844,7 +881,7 @@ async fn handle_link_request_as_intermediate<'a>(
 async fn handle_link_request<'a>(
     packet: &Packet,
     iface: AddressHash,
-    mut handler: MutexGuard<'a, TransportHandler>,
+    handler: MutexGuard<'a, TransportHandler>,
 ) {
     if let Some(destination) = handler
         .single_in_destinations
@@ -990,10 +1027,12 @@ async fn manage_transport(
 ) {
     let cancel = handler.lock().await.cancel.clone();
     let retransmit = handler.lock().await.config.retransmit;
+    let stats = handler.lock().await.stats.clone();
 
     let _packet_task = {
         let handler = handler.clone();
         let cancel = cancel.clone();
+        let stats = stats.clone();
 
         log::trace!(
             "tp({}): start packet task",
@@ -1016,6 +1055,8 @@ async fn manage_transport(
                         let _ = iface_messages_tx.send(message);
 
                         let packet = message.packet;
+
+                        stats.record_packet_received(packet.wire_size());
 
                         let handler = handler.lock().await;
 
@@ -1051,7 +1092,7 @@ async fn manage_transport(
                                 message.address,
                                 handler
                             ).await,
-                            PacketType::Proof => handle_proof(&packet, handler).await,
+                            PacketType::Proof => handle_proof(&packet, handler, message.address).await,
                             PacketType::Data => handle_data(&packet, handler).await,
                         }
                     }

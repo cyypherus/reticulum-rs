@@ -259,6 +259,23 @@ impl Packet {
                 .into(),
         )
     }
+
+    pub fn truncated_hash(&self) -> AddressHash {
+        AddressHash::from(self.hash())
+    }
+
+    pub fn wire_size(&self) -> usize {
+        let mut size = 2; // header bytes
+        size += 16; // destination hash
+        if self.transport.is_some() {
+            size += 16; // transport id
+        }
+        if let Some(ref ifac) = self.ifac {
+            size += ifac.as_slice().len();
+        }
+        size += self.data.len();
+        size
+    }
 }
 
 impl Default for Packet {
