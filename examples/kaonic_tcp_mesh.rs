@@ -26,26 +26,29 @@ async fn main() {
 
     log::info!("start kaonic client");
 
-    let _ = transport.lock().await.iface_manager().lock().await.spawn(
-        KaonicGrpc::new(
+    {
+        let iface_mgr = transport.lock().await.iface_manager();
+        let mut mgr = iface_mgr.lock().await;
+        let inner = KaonicGrpc::new(
             format!("http://{}", &args[2]),
             RadioConfig::new_for_module(RadioModule::RadioA),
             None,
-        ),
-        KaonicGrpc::spawn,
-    );
+        );
+        let (context, _unreg) = mgr.new_context(inner, args[2].clone());
+        tokio::spawn(KaonicGrpc::spawn(context));
+    }
 
     log::info!("start tcp client");
 
-    let _ = transport
-        .lock()
-        .await
-        .iface_manager()
-        .lock()
-        .await
-        .spawn(TcpClient::new(&args[1]), TcpClient::spawn);
-
-    log::info!("start tcp client");
+    {
+        let iface_mgr = transport.lock().await.iface_manager();
+        iface_mgr.lock().await.spawn(
+            TcpClient::new(&args[1]),
+            args[1].clone(),
+            iface_mgr.clone(),
+            TcpClient::spawn,
+        );
+    }
 
     let _ = tokio::signal::ctrl_c().await;
 }

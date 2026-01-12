@@ -1,7 +1,6 @@
 use rand_core::OsRng;
 
-use reticulum::destination::link::LinkEvent;
-use reticulum::destination::{DestinationAnnounce, DestinationName};
+use reticulum::destination::DestinationName;
 use reticulum::identity::PrivateIdentity;
 use reticulum::iface::tcp_client::TcpClient;
 use reticulum::transport::{Transport, TransportConfig};
@@ -14,13 +13,13 @@ async fn main() {
 
     log::info!("start tcp app");
 
-    {
-        transport
-            .iface_manager()
-            .lock()
-            .await
-            .spawn(TcpClient::new("127.0.0.1:4242"), TcpClient::spawn);
-    }
+    let iface_mgr = transport.iface_manager();
+    iface_mgr.lock().await.spawn(
+        TcpClient::new("127.0.0.1:4242"),
+        "127.0.0.1:4242".to_string(),
+        iface_mgr.clone(),
+        TcpClient::spawn,
+    );
 
     let identity = PrivateIdentity::new_from_name("link-example");
 
@@ -36,8 +35,7 @@ async fn main() {
         .await;
 
     tokio::spawn(async move {
-        let recv = transport.recv_announces();
-        let mut recv = recv.await;
+        let mut recv = transport.recv_announces();
         loop {
             if let Ok(announce) = recv.recv().await {
                 log::debug!(

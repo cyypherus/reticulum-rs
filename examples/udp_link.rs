@@ -33,14 +33,17 @@ async fn main() {
         SingleInputDestination::new(id.clone(), DestinationName::new("example", "app"));
     let transport = Transport::new(TransportConfig::new("server", &id, true));
 
-    let _ = transport.iface_manager().lock().await.spawn(
-        UdpInterface::new("0.0.0.0:4243", Some("127.0.0.1:4242")),
-        UdpInterface::spawn,
-    );
+    let iface_mgr = transport.iface_manager();
+    {
+        let mut mgr = iface_mgr.lock().await;
+        let inner = UdpInterface::new("0.0.0.0:4243", Some("127.0.0.1:4242"));
+        let (context, _unreg) = mgr.new_context(inner, "0.0.0.0:4243".to_string());
+        tokio::spawn(UdpInterface::spawn(context));
+    }
 
     let dest = Arc::new(tokio::sync::Mutex::new(destination));
 
-    let mut announce_recv = transport.recv_announces().await;
+    let mut announce_recv = transport.recv_announces();
     let mut out_link_events = transport.out_link_events();
 
     let mut links = HashMap::<AddressHash, Arc<tokio::sync::Mutex<Link>>>::new();
@@ -48,7 +51,6 @@ async fn main() {
     loop {
         while let Ok(announce) = announce_recv.try_recv() {
             let destination = announce.destination.lock().await;
-            //println!("ANNOUNCE: {}", destination.desc.address_hash);
             let link = match links.get(&destination.desc.address_hash) {
                 Some(link) => link.clone(),
                 None => {
@@ -83,11 +85,17 @@ async fn main() {
                         data.len()
                     )
                 }
+                LinkEvent::Response { request_id, data } => {
+                    log::info!(
+                        "link {} response req_id={:?} {}B",
+                        link_event.id,
+                        request_id,
+                        data.len()
+                    )
+                }
             }
         }
         transport.send_announce(&dest, None).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-
-    //log::info!("exit");
 }

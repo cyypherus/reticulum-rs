@@ -26,10 +26,6 @@ fn create_data_packet(message: &String, destination: AddressHash) -> Packet {
 
 #[tokio::main]
 async fn main() {
-    // Call: cargo run --example multihop <number of our hop> <number of last hop>
-    // Once the chain is set up, type a line to send it as a message to the last hop
-    // or type "link" to request a link to the last hop.
-
     let mut args = args();
     let our_hop = args.nth(1).map_or(0, |s| s.parse::<u16>().unwrap_or(0));
     let last_hop = args.next().map_or(128, |s| s.parse::<u16>().unwrap_or(128));
@@ -62,18 +58,22 @@ async fn main() {
 
     let our_address = format!("0.0.0.0:{}", our_hop + 5101);
 
-    let _ = transport.iface_manager().lock().await.spawn(
-        TcpServer::new(our_address, transport.iface_manager()),
-        TcpServer::spawn,
-    );
+    let iface_mgr = transport.iface_manager();
+    {
+        let mut mgr = iface_mgr.lock().await;
+        let inner = TcpServer::new(&our_address, iface_mgr.clone());
+        let (context, _unreg) = mgr.new_context(inner, our_address.clone());
+        tokio::spawn(TcpServer::spawn(context));
+    }
 
     if our_hop > 0 {
         let connect_to = format!("127.0.0.1:{}", our_hop + 5100);
-        let client_addr = transport
-            .iface_manager()
-            .lock()
-            .await
-            .spawn(TcpClient::new(connect_to), TcpClient::spawn);
+        iface_mgr.lock().await.spawn(
+            TcpClient::new(&connect_to),
+            connect_to,
+            iface_mgr.clone(),
+            TcpClient::spawn,
+        );
 
         let destination;
         if our_hop == last_hop {
@@ -90,7 +90,7 @@ async fn main() {
 
         announce.transport = Some(transport_id);
         announce.header.header_type = HeaderType::Type2;
-        transport.send_direct(client_addr, announce).await;
+        transport.send_packet(announce).await;
     }
 
     if our_hop == last_hop {
@@ -128,6 +128,9 @@ async fn main() {
                             },
                             LinkEvent::ResourcePacket { context, data } => {
                                 log::info!("Resource packet {:?} {}B", context, data.len());
+                            },
+                            LinkEvent::Response { request_id, data } => {
+                                log::info!("Response req_id={:?} {}B", request_id, data.len());
                             },
                             LinkEvent::Closed => {
                                 log::info!("Link closed");
@@ -180,7 +183,7 @@ async fn main() {
                     log::info!("Sending message: {}", &message);
 
                     let packet = create_data_packet(&message, last_hop_address);
-                    transport.outbound(&packet).await;
+                    transport.send_packet(packet).await;
                 }
             }
         }

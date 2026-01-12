@@ -27,14 +27,17 @@ async fn main() {
 
     log::info!("start kaonic client");
 
-    let _ = transport.lock().await.iface_manager().lock().await.spawn(
-        KaonicGrpc::new(
+    {
+        let iface_mgr = transport.lock().await.iface_manager();
+        let mut mgr = iface_mgr.lock().await;
+        let inner = KaonicGrpc::new(
             format!("http://{}", grpc_addr),
             RadioConfig::new_for_module(RadioModule::RadioA),
             None,
-        ),
-        KaonicGrpc::spawn,
-    );
+        );
+        let (context, _unreg) = mgr.new_context(inner, grpc_addr.clone());
+        tokio::spawn(KaonicGrpc::spawn(context));
+    }
 
     let identity = PrivateIdentity::new_from_name("kaonic-example");
 
@@ -47,7 +50,6 @@ async fn main() {
         )
         .await;
 
-    // Announce task
     {
         let transport = transport.clone();
         tokio::spawn(async move {

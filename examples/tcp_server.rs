@@ -15,10 +15,13 @@ async fn main() {
         true,
     ));
 
-    let _ = transport.iface_manager().lock().await.spawn(
-        TcpServer::new("0.0.0.0:4242", transport.iface_manager()),
-        TcpServer::spawn,
-    );
+    let iface_mgr = transport.iface_manager();
+    {
+        let mut mgr = iface_mgr.lock().await;
+        let inner = TcpServer::new("0.0.0.0:4242", iface_mgr.clone());
+        let (context, _unreg) = mgr.new_context(inner, "0.0.0.0:4242".to_string());
+        tokio::spawn(TcpServer::spawn(context));
+    }
 
     let _ = tokio::signal::ctrl_c().await;
 
