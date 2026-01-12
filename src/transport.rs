@@ -385,17 +385,13 @@ async fn process_command(
     match cmd {
         TransportCommand::SendPacket(packet) => {
             log::debug!("tp: SendPacket command for {:?}", packet.header.packet_type);
-            if packet.header.destination_type == DestinationType::Link {
-                let (routed_packet, maybe_iface) = h.path_table.handle_packet(&packet);
-                if let Some(iface) = maybe_iface {
-                    h.send(TxMessage {
-                        tx_type: TxMessageType::Direct(iface),
-                        packet: routed_packet,
-                    })
-                    .await;
-                } else {
-                    h.send_packet(packet).await;
-                }
+            let (routed_packet, maybe_iface) = h.path_table.handle_packet(&packet);
+            if let Some(iface) = maybe_iface {
+                h.send(TxMessage {
+                    tx_type: TxMessageType::Direct(iface),
+                    packet: routed_packet,
+                })
+                .await;
             } else {
                 h.send_packet(packet).await;
             }
@@ -649,6 +645,13 @@ async fn handle_transport_packet<'a>(
 
     let our_hash = handler.config.identity.address_hash();
     if transport_id != *our_hash {
+        log::trace!(
+            "tp({}): transport packet not for us: transport={} our_hash={} pkt_type={:?}",
+            handler.config.name,
+            transport_id,
+            our_hash,
+            packet.header.packet_type
+        );
         return false;
     }
 
@@ -1451,19 +1454,41 @@ async fn manage_transport(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::packet::HeaderType;
+
+    fn create_test_handler() -> TransportHandler {
+        let config = TransportConfig::default();
+        let iface_manager = Arc::new(Mutex::new(InterfaceManager::new(16)));
+        let (announce_tx, _) = broadcast::channel(16);
+        let (link_in_event_tx, _) = broadcast::channel(16);
+        let (received_data_tx, _) = broadcast::channel(16);
+        let stats = Arc::new(TransportStats::new());
+
+        TransportHandler {
+            config,
+            iface_manager,
+            announce_tx,
+            path_table: PathTable::new(),
+            announce_table: AnnounceTable::new(),
+            link_table: LinkTable::new(),
+            reverse_table: ReverseTable::new(),
+            single_in_destinations: HashMap::new(),
+            single_out_destinations: HashMap::new(),
+            announce_limits: AnnounceLimits::new(),
+            out_links: HashMap::new(),
+            in_links: HashMap::new(),
+            packet_cache: Mutex::new(PacketCache::new()),
+            stats,
+            link_in_event_tx,
+            received_data_tx,
+            cancel: CancellationToken::new(),
+        }
+    }
 
     #[tokio::test]
     async fn drop_duplicates() {
-        let mut config: TransportConfig = Default::default();
-        config.set_retransmit(true);
+        let handler = create_test_handler();
 
-        let transport = Transport::new(config);
-        let handler = transport.get_handler();
-
-        let source1 = AddressHash::new_from_slice(&[1u8; 32]);
-        let source2 = AddressHash::new_from_slice(&[2u8; 32]);
         let next_hop_iface = AddressHash::new_from_slice(&[3u8; 32]);
         let destination = AddressHash::new_from_slice(&[4u8; 32]);
 
@@ -1474,61 +1499,41 @@ mod tests {
         announce.transport = Some(destination);
 
         assert!(
-            handler
-                .lock()
-                .await
-                .filter_duplicate_packets(&announce)
-                .await
+            handler.filter_duplicate_packets(&announce).await,
+            "first announce should pass"
         );
-
-        handle_announce(&announce, handler.lock().await, next_hop_iface).await;
 
         let mut data_packet: Packet = Default::default();
         data_packet.data = PacketDataBuffer::new_from_slice(b"foo");
         data_packet.destination = destination;
-        let mut duplicate: Packet = data_packet.clone();
+        let duplicate: Packet = data_packet;
 
-        let mut different_packet = data_packet.clone();
+        let mut different_packet = data_packet;
         different_packet.data = PacketDataBuffer::new_from_slice(b"bar");
 
         assert!(
-            handler
-                .lock()
-                .await
-                .filter_duplicate_packets(&data_packet)
-                .await
+            handler.filter_duplicate_packets(&data_packet).await,
+            "first data packet should pass"
         );
         assert!(
-            !handler
-                .lock()
-                .await
-                .filter_duplicate_packets(&duplicate)
-                .await
+            !handler.filter_duplicate_packets(&duplicate).await,
+            "duplicate should be filtered"
         );
         assert!(
-            handler
-                .lock()
-                .await
-                .filter_duplicate_packets(&different_packet)
-                .await
+            handler.filter_duplicate_packets(&different_packet).await,
+            "different packet should pass"
         );
 
         tokio::time::sleep(Duration::from_secs(2)).await;
         handler
-            .lock()
-            .await
             .packet_cache
             .lock()
             .await
             .release(Duration::from_secs(1));
 
-        // Packet should have been removed from cache (stale)
         assert!(
-            handler
-                .lock()
-                .await
-                .filter_duplicate_packets(&duplicate)
-                .await
+            handler.filter_duplicate_packets(&duplicate).await,
+            "after cache expiry, duplicate should pass again"
         );
     }
 }

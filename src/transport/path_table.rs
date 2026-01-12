@@ -48,7 +48,9 @@ impl PathTable {
         transport_id: Option<AddressHash>,
         iface: AddressHash,
     ) {
-        let hops = announce.header.hops + 1;
+        // Store the announce's incoming hops value directly (not incremented)
+        // Python: announce_hops = packet.hops
+        let hops = announce.header.hops;
 
         // Python uses <= to allow same-hop-count updates (for path refresh)
         // Only reject if new announce has MORE hops than existing
@@ -70,7 +72,7 @@ impl PathTable {
         self.map.insert(announce.destination, new_entry);
 
         log::info!(
-            "{} is now reachable over {} hops through {}",
+            "{} is now {} hops away via {}",
             announce.destination,
             hops,
             received_from,

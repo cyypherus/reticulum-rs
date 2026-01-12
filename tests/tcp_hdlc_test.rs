@@ -14,17 +14,21 @@ async fn build_transport(name: &str, server_addr: &str, client_addr: &[&str]) ->
         true,
     ));
 
-    transport.iface_manager().lock().await.spawn(
-        TcpServer::new(server_addr, transport.iface_manager()),
-        TcpServer::spawn,
-    );
+    let iface_mgr = transport.iface_manager();
+    {
+        let mut mgr = iface_mgr.lock().await;
+        let inner = TcpServer::new(server_addr, iface_mgr.clone());
+        let (context, _unreg) = mgr.new_context(inner, server_addr.to_string());
+        tokio::spawn(TcpServer::spawn(context));
+    }
 
     for &addr in client_addr {
-        transport
-            .iface_manager()
-            .lock()
-            .await
-            .spawn(TcpClient::new(addr), TcpClient::spawn);
+        iface_mgr.lock().await.spawn(
+            TcpClient::new(addr),
+            addr.to_string(),
+            iface_mgr.clone(),
+            TcpClient::spawn,
+        );
     }
 
     log::info!("test: transport {} created", name);

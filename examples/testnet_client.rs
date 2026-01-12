@@ -14,9 +14,11 @@ async fn main() {
 
     let transport = Transport::new(TransportConfig::default());
 
-    // https://reticulum.network/manual/gettingstartedfast.html#connect-to-the-public-testnet
-    transport.iface_manager().lock().await.spawn(
+    let iface_mgr = transport.iface_manager();
+    iface_mgr.lock().await.spawn(
         TcpClient::new("amsterdam.connect.reticulum.network:4965"),
+        "amsterdam.connect.reticulum.network:4965".to_string(),
+        iface_mgr.clone(),
         TcpClient::spawn,
     );
 
@@ -28,7 +30,7 @@ async fn main() {
         let cancel = cancel.clone();
 
         tokio::spawn(async move {
-            let mut announce = transport.lock().await.recv_announces().await;
+            let mut announce = transport.lock().await.recv_announces();
 
             loop {
                 select! {

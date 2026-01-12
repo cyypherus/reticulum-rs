@@ -17,14 +17,17 @@ async fn main() {
 
     let transport = Arc::new(Mutex::new(Transport::new(config)));
 
-    let _ = transport.lock().await.iface_manager().lock().await.spawn(
-        KaonicGrpc::new(
+    let iface_mgr = transport.lock().await.iface_manager();
+    {
+        let mut mgr = iface_mgr.lock().await;
+        let inner = KaonicGrpc::new(
             "http://127.0.0.1:8080",
             RadioConfig::new_for_module(RadioModule::RadioA),
             None,
-        ),
-        KaonicGrpc::spawn,
-    );
+        );
+        let (context, _unreg) = mgr.new_context(inner, "127.0.0.1:8080".to_string());
+        tokio::spawn(KaonicGrpc::spawn(context));
+    }
 
     let _ = tokio::signal::ctrl_c().await;
 }
