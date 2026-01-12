@@ -94,7 +94,9 @@ impl AnnounceTable {
         let entry = AnnounceEntry {
             packet: announce.clone(),
             timestamp: now,
-            retransmit_timeout: now + PATHFINDER_G + Duration::from_millis(random_window_ms()),
+            // Initial timeout is just the random window (0-500ms), not PATHFINDER_G
+            // PATHFINDER_G is used for subsequent retransmits
+            retransmit_timeout: now + Duration::from_millis(random_window_ms()),
             received_from,
             retries: 0,
             local_rebroadcasts: 0,

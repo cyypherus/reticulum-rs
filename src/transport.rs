@@ -1223,6 +1223,7 @@ async fn retransmit_announces<'a>(mut handler: MutexGuard<'a, TransportHandler>)
     }
 
     for (received_from, announce) in announces {
+        handler.stats.record_announce_relayed();
         let message = TxMessage {
             tx_type: TxMessageType::Broadcast(Some(received_from)),
             packet: announce,
