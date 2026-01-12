@@ -654,7 +654,9 @@ async fn handle_transport_packet<'a>(
     let (next_hop, outbound_iface) = entry;
     let remaining_hops = handler.path_table.hops(&packet.destination).unwrap_or(0);
 
+    // Python Transport.py lines 1433-1449
     let forwarded_packet = if remaining_hops > 1 {
+        // More than 1 hop: keep Type2 header with new next_hop
         Packet {
             header: Header {
                 ifac_flag: IfacFlag::Authenticated,
@@ -670,7 +672,8 @@ async fn handle_transport_packet<'a>(
             context: packet.context,
             data: packet.data,
         }
-    } else {
+    } else if remaining_hops == 1 {
+        // Exactly 1 hop: strip transport headers, convert to Type1 broadcast
         Packet {
             header: Header {
                 ifac_flag: IfacFlag::Authenticated,
@@ -683,6 +686,23 @@ async fn handle_transport_packet<'a>(
             ifac: None,
             destination: packet.destination,
             transport: None,
+            context: packet.context,
+            data: packet.data,
+        }
+    } else {
+        // remaining_hops == 0: destination directly reachable, keep original header format
+        Packet {
+            header: Header {
+                ifac_flag: packet.header.ifac_flag,
+                header_type: packet.header.header_type,
+                propagation_type: packet.header.propagation_type,
+                destination_type: packet.header.destination_type,
+                packet_type: packet.header.packet_type,
+                hops: packet.header.hops + 1,
+            },
+            ifac: packet.ifac,
+            destination: packet.destination,
+            transport: packet.transport,
             context: packet.context,
             data: packet.data,
         }
@@ -720,6 +740,9 @@ async fn handle_transport_packet<'a>(
     }
 
     handler.stats.record_packet_relayed(packet.wire_size());
+
+    // Refresh path table timestamp (Python line 1504)
+    handler.path_table.refresh(&packet.destination);
 
     log::debug!(
         "tp({}): forwarding transport packet {} -> {} via {}",
@@ -784,7 +807,7 @@ async fn handle_keepalive_response<'a>(
 
 async fn handle_data<'a>(
     packet: &Packet,
-    handler: MutexGuard<'a, TransportHandler>,
+    mut handler: MutexGuard<'a, TransportHandler>,
     receiving_iface: AddressHash,
 ) {
     let mut data_handled = false;

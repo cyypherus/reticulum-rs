@@ -215,10 +215,10 @@ impl LinkTable {
 
         log::trace!(
             "Link request proof validated for transport via {}",
-            entry.next_hop_iface
+            entry.received_from
         );
 
-        entry.remaining_hops = proof.header.hops;
+        // Python only sets validated=True here, remaining_hops was already set at link entry creation
         entry.validated = true;
 
         Some(send_backwards(proof, entry))
@@ -242,11 +242,11 @@ impl LinkTable {
     }
 
     pub fn forward_link_packet(
-        &self,
+        &mut self,
         packet: &Packet,
         receiving_iface: AddressHash,
     ) -> Option<(Packet, AddressHash)> {
-        let entry = self.0.get(&packet.destination)?;
+        let entry = self.0.get_mut(&packet.destination)?;
 
         if !entry.validated {
             return None;
@@ -276,6 +276,9 @@ impl LinkTable {
         };
 
         let outbound_interface = outbound_interface?;
+
+        // Refresh timestamp (Python line 1549)
+        entry.timestamp = Instant::now();
 
         let forwarded = Packet {
             header: Header {
