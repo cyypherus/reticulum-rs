@@ -60,8 +60,6 @@ mod stats;
 use reverse_table::ReverseTable;
 pub use stats::{TransportStats, TransportStatsSnapshot};
 
-// TODO: Configure via features
-const PACKET_TRACE: bool = false;
 pub const PATHFINDER_M: usize = 128; // Max hops
 
 const INTERVAL_LINKS_CHECK: Duration = Duration::from_secs(1);
@@ -1250,9 +1248,8 @@ async fn manage_transport(
 
                         let mut handler = handler.lock().await;
 
-                        if PACKET_TRACE {
-                            log::trace!("tp: << rx({}) = {} {}", message.address, packet, packet.hash());
-                        }
+                        #[cfg(feature = "packet-trace")]
+                        log::trace!("tp: << rx({}) = {} {}", message.address, packet, packet.hash());
 
                         if let Some(cached_packet) = handler.handle_cache_request(&packet).await {
                             handler.send_packet(cached_packet).await;

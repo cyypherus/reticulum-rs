@@ -11,9 +11,6 @@ use crate::serde::Serialize;
 
 use super::{Interface, InterfaceContext};
 
-// TODO: Configure via features
-const PACKET_TRACE: bool = true;
-
 pub struct UdpInterface {
     bind_addr: String,
     forward_addr: Option<String>,
@@ -88,9 +85,8 @@ impl UdpInterface {
                                     }
                                     Ok((n, _in_addr)) => {
                                         if let Ok(packet) = Packet::deserialize(&mut InputBuffer::new(&rx_buffer[..n])) {
-                                            if PACKET_TRACE {
-                                                log::trace!("udp_interface: rx << ({}) {}", iface_address, packet);
-                                            }
+                                            #[cfg(feature = "packet-trace")]
+                                            log::trace!("udp_interface: rx << ({}) {}", iface_address, packet);
                                             let _ = rx_channel.send(RxMessage { address: iface_address, packet }).await;
                                         } else {
                                             log::warn!("udp_interface: couldn't decode packet");
@@ -133,9 +129,8 @@ impl UdpInterface {
                                 }
                                 Some(message) = tx_channel.recv() => {
                                     let packet = message.packet;
-                                    if PACKET_TRACE {
-                                        log::trace!("udp_interface: tx >> ({}) {}", iface_address, packet);
-                                    }
+                                    #[cfg(feature = "packet-trace")]
+                                    log::trace!("udp_interface: tx >> ({}) {}", iface_address, packet);
                                     let mut output = OutputBuffer::new(&mut tx_buffer);
                                     if packet.serialize(&mut output).is_ok() {
                                         let _ = socket.send_to(output.as_slice(), &forward_addr).await;

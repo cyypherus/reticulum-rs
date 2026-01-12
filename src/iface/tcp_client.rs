@@ -18,9 +18,6 @@ use alloc::string::String;
 use super::hdlc::Hdlc;
 use super::{Interface, InterfaceContext, InterfaceManager, UnregisteredInterface};
 
-// TODO: Configure via features
-const PACKET_TRACE: bool = true;
-
 pub struct TcpClient {
     addr: String,
     stream: Option<TcpStream>,
@@ -136,9 +133,8 @@ impl TcpClient {
                                                     let mut output = OutputBuffer::new(&mut hdlc_rx_buffer[..]);
                                                     if Hdlc::decode(frame_buffer, &mut output).is_ok() {
                                                         if let Ok(packet) = Packet::deserialize(&mut InputBuffer::new(output.as_slice())) {
-                                                            if PACKET_TRACE {
-                                                                log::trace!("tcp_client: rx << ({}) {}", iface_address, packet);
-                                                            }
+                                                            #[cfg(feature = "packet-trace")]
+                                                            log::trace!("tcp_client: rx << ({}) {}", iface_address, packet);
                                                             if let Err(e) = rx_channel.send(RxMessage { address: iface_address, packet }).await {
                                                                 log::error!("tcp_client: failed to send to rx_channel: {}", e);
                                                             }
@@ -194,14 +190,12 @@ impl TcpClient {
                             }
                             Some(message) = tx_channel.recv() => {
                                 let packet = message.packet;
-                                if PACKET_TRACE {
-                                    log::trace!("tcp_client: tx >> ({}) {} ctx={:02x}", iface_address, packet, packet.context as u8);
-                                }
+                                #[cfg(feature = "packet-trace")]
+                                log::trace!("tcp_client: tx >> ({}) {} ctx={:02x}", iface_address, packet, packet.context as u8);
                                 let mut output = OutputBuffer::new(&mut tx_buffer);
                                 if packet.serialize(&mut output).is_ok() {
-                                    if PACKET_TRACE {
-                                        log::trace!("tcp_client: tx raw {}B = {}", output.as_slice().len(), hex::encode(output.as_slice()));
-                                    }
+                                    #[cfg(feature = "packet-trace")]
+                                    log::trace!("tcp_client: tx raw {}B = {}", output.as_slice().len(), hex::encode(output.as_slice()));
 
                                     let mut hdlc_output = OutputBuffer::new(&mut hdlc_tx_buffer[..]);
 

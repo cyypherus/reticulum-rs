@@ -57,6 +57,7 @@ env_logger = "0.10"
 default = ["alloc"]
 alloc = []
 fernet-aes128 = []
+packet-trace = []
 
 [build-dependencies]
 tonic-build = "0.13.0"
