@@ -37,14 +37,6 @@ impl ReverseTable {
         self.map.insert(packet_hash, entry);
     }
 
-    pub fn get(&self, packet_hash: &AddressHash) -> Option<&ReverseEntry> {
-        self.map.get(packet_hash)
-    }
-
-    pub fn remove(&mut self, packet_hash: &AddressHash) -> Option<ReverseEntry> {
-        self.map.remove(packet_hash)
-    }
-
     pub fn handle_proof(
         &mut self,
         proof: &Packet,
@@ -89,9 +81,5 @@ impl ReverseTable {
         let now = Instant::now();
         self.map
             .retain(|_, entry| now.duration_since(entry.timestamp) < REVERSE_TIMEOUT);
-    }
-
-    pub fn len(&self) -> usize {
-        self.map.len()
     }
 }

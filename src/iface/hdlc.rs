@@ -34,9 +34,9 @@ impl Hdlc {
         let mut start_index: usize = 0;
         let mut end_index: usize = 0;
 
-        for i in 0..data.len() {
+        for (i, &byte) in data.iter().enumerate() {
             // Search for HDLC frame flags only
-            if data[i] != HDLC_FRAME_FLAG {
+            if byte != HDLC_FRAME_FLAG {
                 continue;
             }
 
@@ -52,11 +52,11 @@ impl Hdlc {
             }
 
             if start && end {
-                return Option::Some((start_index, end_index));
+                return Some((start_index, end_index));
             }
         }
 
-        return Option::None;
+        None
     }
 
     pub fn decode(data: &[u8], output: &mut OutputBuffer) -> Result<usize, RnsError> {

@@ -18,7 +18,6 @@ pub struct LinkEntry {
     pub next_hop: AddressHash,
     pub next_hop_iface: AddressHash,
     pub received_from: AddressHash,
-    pub original_destination: AddressHash,
     pub destination_identity: Identity,
     pub taken_hops: u8,
     pub remaining_hops: u8,
@@ -55,7 +54,6 @@ impl LinkTable {
     pub fn add(
         &mut self,
         link_request: &Packet,
-        destination: AddressHash,
         destination_identity: Identity,
         received_from: AddressHash,
         next_hop: AddressHash,
@@ -81,7 +79,6 @@ impl LinkTable {
             next_hop,
             next_hop_iface: iface,
             received_from,
-            original_destination: destination,
             destination_identity,
             taken_hops,
             remaining_hops,
@@ -89,13 +86,6 @@ impl LinkTable {
         };
 
         self.0.insert(link_id, entry);
-    }
-
-    pub fn original_destination(&self, link_id: &LinkId) -> Option<AddressHash> {
-        self.0
-            .get(link_id)
-            .filter(|e| e.validated)
-            .map(|e| e.original_destination)
     }
 
     pub fn handle_keepalive(&self, packet: &Packet) -> Option<(Packet, AddressHash)> {

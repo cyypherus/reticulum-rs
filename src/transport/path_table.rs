@@ -1,7 +1,7 @@
 use std::{collections::HashMap, time::Instant};
 
 use crate::{
-    hash::{AddressHash, Hash},
+    hash::AddressHash,
     packet::{DestinationType, Header, HeaderType, IfacFlag, Packet, PacketType, PropagationType},
 };
 
@@ -10,7 +10,6 @@ pub struct PathEntry {
     pub received_from: AddressHash,
     pub hops: u8,
     pub iface: AddressHash,
-    pub packet_hash: Hash,
 }
 
 pub struct PathTable {
@@ -28,10 +27,6 @@ impl PathTable {
         self.map
             .get(destination)
             .map(|entry| (entry.received_from, entry.iface))
-    }
-
-    pub fn next_hop_iface(&self, destination: &AddressHash) -> Option<AddressHash> {
-        self.map.get(destination).map(|entry| entry.iface)
     }
 
     pub fn next_hop(&self, destination: &AddressHash) -> Option<AddressHash> {
@@ -66,7 +61,6 @@ impl PathTable {
             received_from,
             hops,
             iface,
-            packet_hash: announce.hash(),
         };
 
         self.map.insert(announce.destination, new_entry);

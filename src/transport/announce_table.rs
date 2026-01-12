@@ -23,7 +23,6 @@ fn random_window_ms() -> u64 {
 
 pub struct AnnounceEntry {
     pub packet: Packet,
-    pub timestamp: Instant,
     pub retransmit_timeout: Instant,
     pub received_from: AddressHash,
     pub retries: u8,
@@ -72,14 +71,12 @@ impl AnnounceEntry {
 
 pub struct AnnounceTable {
     map: HashMap<AddressHash, AnnounceEntry>,
-    stale: Vec<AddressHash>,
 }
 
 impl AnnounceTable {
     pub fn new() -> Self {
         Self {
             map: HashMap::new(),
-            stale: Vec::new(),
         }
     }
 
@@ -92,8 +89,7 @@ impl AnnounceTable {
         let hops = announce.header.hops + 1;
 
         let entry = AnnounceEntry {
-            packet: announce.clone(),
-            timestamp: now,
+            packet: *announce,
             // Initial timeout is just the random window (0-500ms), not PATHFINDER_G
             // PATHFINDER_G is used for subsequent retransmits
             retransmit_timeout: now + Duration::from_millis(random_window_ms()),
@@ -106,27 +102,20 @@ impl AnnounceTable {
         self.map.insert(destination, entry);
     }
 
-    pub fn clear(&mut self) {
-        self.map.clear();
-        self.stale.clear();
-    }
-
-    pub fn stale(&mut self, destination: &AddressHash) {
-        self.map.remove(destination);
-    }
-
     pub fn new_packet(
         &mut self,
         dest_hash: &AddressHash,
         transport_id: &AddressHash,
     ) -> Option<(AddressHash, Packet)> {
-        // temporary hack
         self.map
             .get_mut(dest_hash)
-            .map_or(None, |e| e.retransmit(transport_id))
+            .and_then(|e| e.retransmit(transport_id))
     }
 
-    pub fn to_retransmit(&mut self, transport_id: &AddressHash) -> Vec<(AddressHash, Packet)> {
+    pub fn collect_retransmits(
+        &mut self,
+        transport_id: &AddressHash,
+    ) -> Vec<(AddressHash, Packet)> {
         let mut packets = vec![];
         let mut completed = vec![];
 

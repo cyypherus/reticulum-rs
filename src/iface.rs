@@ -218,7 +218,7 @@ impl InterfaceManager {
         R::Output: Send + 'static,
     {
         let (context, unreg) = self.new_context(inner, name);
-        let address = context.channel.address().clone();
+        let address = *context.channel.address();
 
         task::spawn(worker(context, iface_manager, unreg));
 
@@ -266,7 +266,7 @@ impl InterfaceManager {
                     message.packet.header.packet_type,
                     iface.address
                 );
-                let _ = iface.tx_send.send(message.clone()).await;
+                let _ = iface.tx_send.send(message).await;
                 sent_count += 1;
             }
         }

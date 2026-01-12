@@ -13,4 +13,3 @@ pub mod resource;
 pub mod transport;
 
 mod serde;
-mod utils;

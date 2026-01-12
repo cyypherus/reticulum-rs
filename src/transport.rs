@@ -141,7 +141,6 @@ struct TransportHandler {
 }
 
 pub struct Transport {
-    name: String,
     cmd_tx: mpsc::Sender<TransportCommand>,
     announce_tx: broadcast::Sender<AnnounceEvent>,
     link_in_event_tx: broadcast::Sender<LinkEventData>,
@@ -200,7 +199,6 @@ impl Transport {
         let stats = Arc::new(TransportStats::new());
 
         let cancel = CancellationToken::new();
-        let name = config.name.clone();
         let handler = Arc::new(Mutex::new(TransportHandler {
             config,
             iface_manager: iface_manager.clone(),
@@ -233,7 +231,6 @@ impl Transport {
         }
 
         Self {
-            name,
             cmd_tx,
             announce_tx,
             iface_manager,
@@ -596,12 +593,9 @@ async fn handle_proof<'a>(
 
     for link in handler.out_links.values() {
         let mut link = link.lock().await;
-        match link.handle_packet(packet) {
-            LinkHandleResult::Activated => {
-                let rtt_packet = link.create_rtt();
-                handler.send_packet(rtt_packet).await;
-            }
-            _ => {}
+        if let LinkHandleResult::Activated = link.handle_packet(packet) {
+            let rtt_packet = link.create_rtt();
+            handler.send_packet(rtt_packet).await;
         }
     }
 
@@ -758,7 +752,6 @@ async fn handle_transport_packet<'a>(
 
         handler.link_table.add(
             packet,
-            packet.destination,
             destination_identity,
             received_from,
             next_hop,
@@ -819,21 +812,21 @@ async fn handle_keepalive_response<'a>(
     packet: &Packet,
     handler: &MutexGuard<'a, TransportHandler>,
 ) -> bool {
-    if packet.context == PacketContext::KeepAlive {
-        if packet.data.as_slice()[0] == KEEP_ALIVE_RESPONSE {
-            let lookup = handler.link_table.handle_keepalive(packet);
+    if packet.context == PacketContext::KeepAlive
+        && packet.data.as_slice()[0] == KEEP_ALIVE_RESPONSE
+    {
+        let lookup = handler.link_table.handle_keepalive(packet);
 
-            if let Some((propagated, iface)) = lookup {
-                handler
-                    .send(TxMessage {
-                        tx_type: TxMessageType::Direct(iface),
-                        packet: propagated,
-                    })
-                    .await;
-            }
-
-            return true;
+        if let Some((propagated, iface)) = lookup {
+            handler
+                .send(TxMessage {
+                    tx_type: TxMessageType::Direct(iface),
+                    packet: propagated,
+                })
+                .await;
         }
+
+        return true;
     }
 
     false
@@ -850,12 +843,9 @@ async fn handle_data<'a>(
         if let Some(link) = handler.in_links.get(&packet.destination).cloned() {
             let mut link = link.lock().await;
             let result = link.handle_packet(packet);
-            match result {
-                LinkHandleResult::KeepAlive => {
-                    let packet = link.keep_alive_packet(KEEP_ALIVE_RESPONSE);
-                    handler.send_packet(packet).await;
-                }
-                _ => {}
+            if let LinkHandleResult::KeepAlive = result {
+                let packet = link.keep_alive_packet(KEEP_ALIVE_RESPONSE);
+                handler.send_packet(packet).await;
             }
         }
 
@@ -912,8 +902,8 @@ async fn handle_data<'a>(
             handler
                 .received_data_tx
                 .send(ReceivedData {
-                    destination: packet.destination.clone(),
-                    data: packet.data.clone(),
+                    destination: packet.destination,
+                    data: packet.data,
                 })
                 .ok();
         } else {
@@ -982,7 +972,7 @@ async fn handle_announce<'a>(
 
         let retransmit = handler.config.retransmit;
         if retransmit {
-            let transport_id = handler.config.identity.address_hash().clone();
+            let transport_id = *handler.config.identity.address_hash();
             if let Some((recv_from, packet)) =
                 handler.announce_table.new_packet(&dest_hash, &transport_id)
             {
@@ -998,7 +988,7 @@ async fn handle_announce<'a>(
 
         let _ = handler.announce_tx.send(AnnounceEvent {
             destination,
-            app_data: PacketDataBuffer::new_from_slice(&app_data),
+            app_data: PacketDataBuffer::new_from_slice(app_data),
         });
     }
 }
@@ -1057,7 +1047,6 @@ async fn handle_link_request_as_intermediate<'a>(
 ) {
     handler.link_table.add(
         packet,
-        packet.destination,
         destination_identity,
         received_from,
         next_hop,
@@ -1140,7 +1129,7 @@ async fn handle_check_links<'a>(mut handler: MutexGuard<'a, TransportHandler>) {
     }
 
     for addr in &links_to_remove {
-        handler.in_links.remove(&addr);
+        handler.in_links.remove(addr);
     }
 
     links_to_remove.clear();
@@ -1154,7 +1143,7 @@ async fn handle_check_links<'a>(mut handler: MutexGuard<'a, TransportHandler>) {
     }
 
     for addr in &links_to_remove {
-        handler.out_links.remove(&addr);
+        handler.out_links.remove(addr);
     }
 
     for link_entry in &handler.out_links {
@@ -1199,8 +1188,8 @@ async fn handle_cleanup<'a>(handler: MutexGuard<'a, TransportHandler>) {
 }
 
 async fn retransmit_announces<'a>(mut handler: MutexGuard<'a, TransportHandler>) {
-    let transport_id = handler.config.identity.address_hash().clone();
-    let announces = handler.announce_table.to_retransmit(&transport_id);
+    let transport_id = *handler.config.identity.address_hash();
+    let announces = handler.announce_table.collect_retransmits(&transport_id);
 
     if announces.is_empty() {
         return;
@@ -1214,24 +1203,6 @@ async fn retransmit_announces<'a>(mut handler: MutexGuard<'a, TransportHandler>)
         };
 
         handler.send(message).await;
-    }
-}
-
-fn create_retransmit_packet(packet: &Packet) -> Packet {
-    Packet {
-        header: Header {
-            ifac_flag: packet.header.ifac_flag,
-            header_type: packet.header.header_type,
-            propagation_type: packet.header.propagation_type,
-            destination_type: packet.header.destination_type,
-            packet_type: packet.header.packet_type,
-            hops: packet.header.hops + 1,
-        },
-        ifac: packet.ifac,
-        destination: packet.destination,
-        transport: packet.transport,
-        context: packet.context,
-        data: packet.data,
     }
 }
 

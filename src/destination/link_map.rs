@@ -4,15 +4,14 @@ use crate::hash::AddressHash;
 
 use super::link::LinkId;
 
+#[derive(Default)]
 pub struct LinkMap {
     map: HashMap<AddressHash, LinkId>,
 }
 
 impl LinkMap {
     pub fn new() -> Self {
-        Self {
-            map: HashMap::new(),
-        }
+        Self::default()
     }
 
     pub fn resolve(&self, address: &AddressHash) -> Option<LinkId> {

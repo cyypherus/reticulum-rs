@@ -45,12 +45,18 @@ pub struct LinkPayload {
     len: usize,
 }
 
-impl LinkPayload {
-    pub fn new() -> Self {
+impl Default for LinkPayload {
+    fn default() -> Self {
         Self {
             buffer: [0u8; PACKET_MDU],
             len: 0,
         }
+    }
+}
+
+impl LinkPayload {
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn new_from_slice(data: &[u8]) -> Self {
@@ -63,12 +69,10 @@ impl LinkPayload {
         Self { buffer, len }
     }
 
-    pub fn new_from_vec(data: &Vec<u8>) -> Self {
+    pub fn new_from_vec(data: &[u8]) -> Self {
         let mut buffer = [0u8; PACKET_MDU];
-
-        for i in 0..min(buffer.len(), data.len()) {
-            buffer[i] = data[i];
-        }
+        let len = min(buffer.len(), data.len());
+        buffer[..len].copy_from_slice(&data[..len]);
 
         Self {
             buffer,
@@ -78,6 +82,10 @@ impl LinkPayload {
 
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -98,9 +106,9 @@ impl From<&Packet> for LinkId {
 
         AddressHash::new_from_hash(&Hash::new(
             Hash::generator()
-                .chain_update(&[packet.header.to_meta() & 0b00001111])
+                .chain_update([packet.header.to_meta() & 0b00001111])
                 .chain_update(packet.destination.as_slice())
-                .chain_update(&[packet.context as u8])
+                .chain_update([packet.context as u8])
                 .chain_update(hashable_data)
                 .finalize()
                 .into(),
@@ -117,7 +125,7 @@ pub enum LinkHandleResult {
 #[derive(Clone)]
 pub enum LinkEvent {
     Activated,
-    Data(LinkPayload),
+    Data(Box<LinkPayload>),
     ResourcePacket {
         context: PacketContext,
         data: Vec<u8>,
@@ -246,7 +254,7 @@ impl Link {
         packet_data.safe_write(&signature.to_bytes()[..]);
         packet_data.safe_write(self.priv_identity.as_identity().public_key.as_bytes());
 
-        let packet = Packet {
+        Packet {
             header: Header {
                 packet_type: PacketType::Proof,
                 ..Default::default()
@@ -256,9 +264,7 @@ impl Link {
             transport: None,
             context: PacketContext::LinkRequestProof,
             data: packet_data,
-        };
-
-        packet
+        }
     }
 
     fn handle_data_packet(&mut self, packet: &Packet) -> LinkHandleResult {
@@ -272,18 +278,20 @@ impl Link {
                 if let Ok(plain_text) = self.decrypt(packet.data.as_slice(), &mut buffer[..]) {
                     log::trace!("link({}): data {}B", self.id, plain_text.len());
                     self.request_time = Instant::now();
-                    self.post_event(LinkEvent::Data(LinkPayload::new_from_slice(plain_text)));
+                    self.post_event(LinkEvent::Data(Box::new(LinkPayload::new_from_slice(
+                        plain_text,
+                    ))));
                 } else {
                     log::error!("link({}): can't decrypt packet", self.id);
                 }
             }
             PacketContext::KeepAlive => {
-                if packet.data.len() > 0 && packet.data.as_slice()[0] == 0xFF {
+                if !packet.data.is_empty() && packet.data.as_slice()[0] == 0xFF {
                     self.request_time = Instant::now();
                     log::trace!("link({}): keep-alive request", self.id);
                     return LinkHandleResult::KeepAlive;
                 }
-                if packet.data.len() > 0 && packet.data.as_slice()[0] == 0xFE {
+                if !packet.data.is_empty() && packet.data.as_slice()[0] == 0xFE {
                     log::trace!("link({}): keep-alive response", self.id);
                     self.request_time = Instant::now();
                     return LinkHandleResult::None;
@@ -393,7 +401,7 @@ impl Link {
             _ => {}
         }
 
-        return LinkHandleResult::None;
+        LinkHandleResult::None
     }
 
     pub fn data_packet(&self, data: &[u8]) -> Result<Packet, RnsError> {
@@ -500,7 +508,7 @@ impl Link {
 
         self.derived_key = self
             .priv_identity
-            .derive_key(&self.peer_identity.public_key, Some(&self.id.as_slice()));
+            .derive_key(&self.peer_identity.public_key, Some(self.id.as_slice()));
     }
 
     fn post_event(&self, event: LinkEvent) {
