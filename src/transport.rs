@@ -767,7 +767,11 @@ async fn handle_keepalive_response<'a>(
     false
 }
 
-async fn handle_data<'a>(packet: &Packet, handler: MutexGuard<'a, TransportHandler>) {
+async fn handle_data<'a>(
+    packet: &Packet,
+    handler: MutexGuard<'a, TransportHandler>,
+    receiving_iface: AddressHash,
+) {
     let mut data_handled = false;
 
     if packet.header.destination_type == DestinationType::Link {
@@ -805,22 +809,21 @@ async fn handle_data<'a>(packet: &Packet, handler: MutexGuard<'a, TransportHandl
             return;
         }
 
-        let lookup = handler.link_table.original_destination(&packet.destination);
-        if lookup.is_some() {
-            let sent = send_to_next_hop(packet, &handler, lookup).await;
-
-            if sent {
-                handler.stats.record_link_packet_relayed();
-            }
+        if let Some((forwarded, outbound_iface)) = handler
+            .link_table
+            .forward_link_packet(packet, receiving_iface)
+        {
+            handler.stats.record_link_packet_relayed();
+            handler
+                .send(TxMessage {
+                    tx_type: TxMessageType::Direct(outbound_iface),
+                    packet: forwarded,
+                })
+                .await;
 
             log::trace!(
-                "tp({}): {} packet to remote link {}",
+                "tp({}): forwarded packet to remote link {}",
                 handler.config.name,
-                if sent {
-                    "forwarded"
-                } else {
-                    "could not forward"
-                },
                 packet.destination
             );
         }
@@ -1208,7 +1211,7 @@ async fn manage_transport(
                                 handler
                             ).await,
                             PacketType::Proof => handle_proof(&packet, handler, message.address).await,
-                            PacketType::Data => handle_data(&packet, handler).await,
+                            PacketType::Data => handle_data(&packet, handler, message.address).await,
                         }
                     }
                 };

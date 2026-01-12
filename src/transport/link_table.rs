@@ -119,4 +119,59 @@ impl LinkTable {
             self.0.remove(&link_id);
         }
     }
+
+    pub fn forward_link_packet(
+        &self,
+        packet: &Packet,
+        receiving_iface: AddressHash,
+    ) -> Option<(Packet, AddressHash)> {
+        let entry = self.0.get(&packet.destination)?;
+
+        if !entry.validated {
+            return None;
+        }
+
+        let outbound_interface = if entry.next_hop_iface == entry.received_from {
+            if packet.header.hops == entry.remaining_hops || packet.header.hops == entry.taken_hops
+            {
+                Some(entry.next_hop_iface)
+            } else {
+                None
+            }
+        } else if receiving_iface == entry.next_hop_iface {
+            if packet.header.hops == entry.remaining_hops {
+                Some(entry.received_from)
+            } else {
+                None
+            }
+        } else if receiving_iface == entry.received_from {
+            if packet.header.hops == entry.taken_hops {
+                Some(entry.next_hop_iface)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let outbound_interface = outbound_interface?;
+
+        let forwarded = Packet {
+            header: Header {
+                ifac_flag: IfacFlag::Authenticated,
+                header_type: HeaderType::Type1,
+                propagation_type: packet.header.propagation_type,
+                destination_type: packet.header.destination_type,
+                packet_type: packet.header.packet_type,
+                hops: packet.header.hops,
+            },
+            ifac: None,
+            destination: packet.destination,
+            transport: None,
+            context: packet.context,
+            data: packet.data,
+        };
+
+        Some((forwarded, outbound_interface))
+    }
 }
