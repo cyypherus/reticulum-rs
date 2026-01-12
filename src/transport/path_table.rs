@@ -50,8 +50,10 @@ impl PathTable {
     ) {
         let hops = announce.header.hops + 1;
 
+        // Python uses <= to allow same-hop-count updates (for path refresh)
+        // Only reject if new announce has MORE hops than existing
         if let Some(existing_entry) = self.map.get(&announce.destination) {
-            if hops >= existing_entry.hops {
+            if hops > existing_entry.hops {
                 return;
             }
         }
